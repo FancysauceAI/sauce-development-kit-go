@@ -1,6 +1,7 @@
 package fancysauce
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -96,18 +97,10 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 		status := http.StatusRequestEntityTooLarge
 		var conflicts []conflict
 		if len(payload) <= maxFactoryBytes {
-			res, err := q.request(ctx, payload)
+			status, conflicts, err = q.request(ctx, payload)
 			if err != nil {
 				return err
 			}
-			status = res.StatusCode
-			if status == http.StatusConflict {
-				var body struct{ Conflicts []conflict }
-				if json.NewDecoder(io.LimitReader(res.Body, maxFactoryBytes)).Decode(&body) == nil {
-					conflicts = body.Conflicts
-				}
-			}
-			closeResponse(res)
 		}
 		rejected := &HTTPError{status}
 		switch status {
@@ -115,17 +108,7 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 			clear(records)
 			return nil
 		case http.StatusConflict:
-			dropped := 0
-			for i, r := range records {
-				if r == (factoryRecord{}) {
-					continue
-				}
-				if slices.Contains(conflicts, r.identity()) {
-					records[i] = factoryRecord{}
-					dropped++
-				}
-			}
-			if dropped == 0 {
+			if !dropConflicts(records, conflicts) {
 				q.client.warn("factory conflict did not identify a submitted record, delivery paused")
 				return rejected
 			}
@@ -148,28 +131,77 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 	}
 }
 
-func (q *factoryQueue) request(ctx context.Context, payload []byte) (*http.Response, error) {
+// A conflict within this request can name several attempts. Retry the first
+// alone to find out whether it also conflicts with an already stored record.
+func dropConflicts(records []factoryRecord, conflicts []conflict) bool {
+	first := make(map[conflict]int)
+	for i, r := range records {
+		if r == (factoryRecord{}) || !slices.Contains(conflicts, r.identity()) {
+			continue
+		}
+		id := r.identity()
+		if _, seen := first[id]; !seen {
+			first[id] = i
+		} else {
+			records[i] = factoryRecord{}
+			first[id] = -1 // Keep the first copy for the next request.
+		}
+	}
+	for _, i := range first {
+		if i >= 0 {
+			records[i] = factoryRecord{}
+		}
+	}
+	return len(first) != 0
+}
+
+func readConflicts(res *http.Response) ([]conflict, error) {
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxFactoryBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxFactoryBytes {
+		return nil, nil
+	}
+	var body struct{ Conflicts []conflict }
+	err = json.NewDecoder(bytes.NewReader(data)).Decode(&body)
+	if err == io.ErrUnexpectedEOF {
+		return nil, err
+	}
+	if err != nil {
+		return nil, nil // A complete but invalid response cannot identify records.
+	}
+	return body.Conflicts, nil
+}
+
+func (q *factoryQueue) request(ctx context.Context, payload []byte) (int, []conflict, error) {
 	backoff := time.Second
 	for {
 		res, err := q.send(ctx, "/v1/factory-runs", payload, false)
 		delay := backoff
 		warning := "factory network error, retrying delivery"
 		if err == nil {
-			if res.StatusCode != http.StatusTooManyRequests && res.StatusCode/100 != 5 {
+			var conflicts []conflict
+			switch {
+			case res.StatusCode == http.StatusConflict:
+				conflicts, err = readConflicts(res)
+			case res.StatusCode == http.StatusTooManyRequests || res.StatusCode/100 == 5:
+				err = &HTTPError{res.StatusCode}
+				warning = err.Error() + ": retrying factory delivery"
+				if seconds, parseErr := strconv.ParseUint(res.Header.Get("Retry-After"), 10, 32); parseErr == nil {
+					delay = max(delay, time.Duration(seconds)*time.Second)
+				}
+			}
+			closeResponse(res)
+			if err == nil {
 				q.mu.Lock()
 				q.retry = nil
 				q.mu.Unlock()
-				return res, nil
+				return res.StatusCode, conflicts, nil
 			}
-			err = &HTTPError{res.StatusCode}
-			warning = err.Error() + ": retrying factory delivery"
-			if seconds, parseErr := strconv.ParseUint(res.Header.Get("Retry-After"), 10, 32); parseErr == nil {
-				delay = time.Duration(seconds) * time.Second
-			}
-			closeResponse(res)
 		}
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return 0, nil, ctx.Err()
 		}
 		q.mu.Lock()
 		q.retry = err
@@ -177,7 +209,7 @@ func (q *factoryQueue) request(ctx context.Context, payload []byte) (*http.Respo
 		q.client.warn(warning)
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return 0, nil, ctx.Err()
 		case <-time.After(delay):
 		}
 		backoff = min(backoff*2, time.Minute)

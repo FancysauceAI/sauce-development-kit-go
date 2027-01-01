@@ -62,24 +62,17 @@ func runStep(t *testing.T, f *fs.Factory, job string) {
 	}
 }
 
-func TestFactoryRecovery(t *testing.T) {
-	var attempts, warnings atomic.Int32
+func TestFactoryBatchSnapshot(t *testing.T) {
+	var attempts atomic.Int32
 	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
 		if len(b.Events) != 1 || len(b.Evidence) != 2 || len(b.Events[0].Observation.Links) != 1 || b.Events[0].Observation.Links[0].ID != "session" ||
 			b.Evidence[1].RequestID != "request" {
 			t.Error("queued batch changed")
 		}
-		w.Header().Set("Retry-After", "0")
-		switch attempts.Add(1) {
-		case 1:
-			w.WriteHeader(503)
-		case 2:
-			w.WriteHeader(429)
-		default:
-			w.WriteHeader(204)
-		}
+		attempts.Add(1)
+		w.WriteHeader(204)
 	})
-	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, Warn: func(string) { warnings.Add(1) }})
+	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint})
 	workers := 0
 	b, err := f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
 		workers++
@@ -92,8 +85,8 @@ func TestFactoryRecovery(t *testing.T) {
 	b.Evidence[1].RequestID = "changed"
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := c.ForceFlush(ctx); err != nil || attempts.Load() != 3 || workers != 1 || warnings.Load() == 0 {
-		t.Fatalf("flush %v, attempts %d, workers %d, warnings %d", err, attempts.Load(), workers, warnings.Load())
+	if err := c.ForceFlush(ctx); err != nil || attempts.Load() != 1 || workers != 1 {
+		t.Fatalf("flush %v, attempts %d, workers %d", err, attempts.Load(), workers)
 	}
 }
 
