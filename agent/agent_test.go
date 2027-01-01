@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,9 +31,10 @@ func script(lines ...string) (stream, *recorder) {
 	return stream{input, bufio.NewScanner(strings.NewReader(strings.Join(lines, "\n")))}, input
 }
 
-func TestClaudeCollectorOnly(t *testing.T) {
-	dir := t.TempDir()
-	manifest := filepath.Join(dir, ".claude-plugin", "plugin.json")
+func claudeFixture(t *testing.T) (dir, manifest, body string) {
+	t.Helper()
+	dir = t.TempDir()
+	manifest = filepath.Join(dir, ".claude-plugin", "plugin.json")
 	script := filepath.Join(dir, collector)
 	for _, file := range []string{script, manifest} {
 		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
@@ -41,10 +45,15 @@ func TestClaudeCollectorOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	group := `[{"hooks":[{"type":"command","command":"node","args":["` + collectorArg + `"]},{"type":"command","command":"extra"}]}]`
-	body := `{"name":"fancysauce-savings","skills":"extra","hooks":{"SessionStart":` + group + `,"UserPromptSubmit":` + group + `}}`
+	body = `{"name":"fancysauce-savings","skills":"extra","hooks":{"SessionStart":` + group + `,"UserPromptSubmit":` + group + `}}`
 	if err := os.WriteFile(manifest, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
+	return dir, manifest, body
+}
+
+func TestClaudeCollectorOnly(t *testing.T) {
+	dir, manifest, body := claudeFixture(t)
 	plugin, err := stage(dir, false)
 	if err != nil {
 		t.Fatal(err)
@@ -188,6 +197,50 @@ func TestWorkerIsolationAndCancellation(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestRunDeliversFailedTurns(t *testing.T) {
+	var received sync.Map
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b fs.Batch
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			t.Error(err)
+		}
+		for _, event := range b.Events {
+			received.Store(event.EventKey, event.Observation.Status)
+		}
+		w.WriteHeader(204)
+	}))
+	defer server.Close()
+	c, err := fs.Init(fs.Config{APIKey: "fs_test", Endpoint: server.URL, Name: "scheduler"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: "install"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, _, _ := claudeFixture(t)
+	w := Worker{Home: t.TempDir(), Dir: t.TempDir(), Model: "test", APIKey: "provider", Executable: filepath.Join(t.TempDir(), "missing")}
+	var keys []string
+	for _, run := range []func(context.Context, fs.Job, fs.Step, string) (Result, error){
+		Claude{Worker: w, PluginDir: dir}.Run,
+		Codex{Worker: w, PluginID: "fancysauce-savings@test"}.Run,
+	} {
+		out, err := run(t.Context(), f.Job("job"), fs.Step{Name: "build"}, "hello")
+		if !errors.Is(err, os.ErrNotExist) || len(out.Batch.Events) != 1 {
+			t.Fatal("expected worker start failure and batch", err)
+		}
+		keys = append(keys, out.Batch.Events[0].EventKey)
+	}
+	if err := c.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if status, _ := received.Load(key); status != "failed" {
+			t.Error("missing failed turn", key)
+		}
 	}
 }
 
