@@ -123,7 +123,7 @@ Batch results are buffered in groups of 64. Flush after the last result. A faile
 
 ## Agent factories
 
-The [agent package](agent/README.md) runs Claude Code or Codex with a provisioned collector. Use the same initialized client. A deployment identifies a registered host and worker installation. The integration ID defaults to `Config.Name`.
+The [agent package](agent/README.md) runs Claude Code or Codex with a provisioned collector. For usage from transcripts, opt into `Worker.PersistSession` and provision a plugin or managed Codex hooks in the worker environment. Use the same initialized client. A deployment identifies a registered host and worker installation. The integration ID defaults to `Config.Name`.
 
 ```go
 factory, err := fancy.Factory(deployment)

@@ -25,6 +25,9 @@ type Worker struct {
 	APIKey              string `json:"-"`
 	BaseURL, Executable string
 	Timeout             time.Duration
+	// PersistSession allows the CLI to write a local transcript for usage
+	// collection. The caller controls retention in the dedicated worker home.
+	PersistSession bool
 }
 
 // Result keeps the provider output separate from the batch. Only Batch is

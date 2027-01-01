@@ -45,7 +45,7 @@ func TestClaudeCollectorOnly(t *testing.T) {
 	if err := os.WriteFile(manifest, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	plugin, err := stage(dir)
+	plugin, err := stage(dir, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestClaudeCollectorOnly(t *testing.T) {
 	if err := os.WriteFile(manifest, []byte(strings.Replace(body, collectorArg, "other", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stage(dir); err == nil {
+	if _, err := stage(dir, false); err == nil {
 		t.Fatal("accepted changed collector command")
 	}
 }
@@ -136,7 +136,7 @@ func TestCodexTurn(t *testing.T) {
 			s, writes := script(lines...)
 			var out Result
 			var ids fs.Result
-			err := (&server{stream: s}).turn(Worker{Model: "test", Dir: root}, plugin, "private", tc.name != "raw events disabled", &out, &ids)
+			err := (&server{stream: s}).turn(Worker{Model: "test", Dir: root}, codexCollector{plugin: plugin}, "private", tc.name != "raw events disabled", &out, &ids)
 			if (err != nil) != tc.reject || strings.Contains(writes.String(), "private") == tc.withhold {
 				t.Fatalf("error or prompt mismatch: %v", err)
 			}
@@ -219,11 +219,13 @@ if [ "$1" = app-server ]; then
   echo '{"id":1,"result":{}}'
   read_frame initialized
   read_frame thread/start
+  case "$line" in *'"ephemeral":true'*) ;; *) exit 1;; esac
   echo '{"id":2,"result":{"thread":{"id":"thread"},"modelProvider":"factory"}}'
   read_frame hello
   echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
   echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[{"type":"agentMessage","text":"answer"}]}}}'
 else
+  case "$*" in *--no-session-persistence*) ;; *) exit 1;; esac
   read_frame initialize
   echo '{"type":"control_response","response":{"request_id":"startup","subtype":"success","response":{}}}'
   read_frame hello

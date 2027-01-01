@@ -145,3 +145,36 @@ func TestInvalidInputNeverStartsWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCodexEventUUID(t *testing.T) {
+	const uuid = "4ceb4b67-6715-5b3e-f497-cb440068e1b8"
+	job := client(t, "worker").Job("job")
+	run := func(event string) fs.Batch {
+		t.Helper()
+		b, err := job.Codex(t.Context(), fs.Step{Name: "review"}, func(context.Context, []string) (fs.Result, error) {
+			req := fs.Request{TurnID: "turn", ResponseID: "response", EventUUID: event}
+			return fs.Result{SessionID: "thread", Requests: []fs.Request{req, req}}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	with, without := run(uuid), run("")
+	if len(with.Evidence) != 2 || len(without.Evidence) != 2 || with.Evidence[1].EventKey != without.Evidence[1].EventKey {
+		t.Fatal("bridge must not change native identity or duplicate evidence")
+	}
+	data, err := json.Marshal(with)
+	if err != nil || strings.Count(string(data), `"eventUuid":"`+uuid+`"`) != 1 {
+		t.Fatal("missing eventUuid", err)
+	}
+	if len(run("invalid").Evidence) != 1 {
+		t.Fatal("accepted malformed UUID")
+	}
+	b, err := job.Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
+		return fs.Result{SessionID: "session", Requests: []fs.Request{{RequestID: "request", EventUUID: uuid}}}, nil
+	})
+	if err != nil || len(b.Evidence) != 1 {
+		t.Fatal("accepted Codex evidence for Claude", err)
+	}
+}

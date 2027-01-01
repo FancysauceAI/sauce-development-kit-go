@@ -8,13 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
 )
 
 // Claude mounts just the collector hooks from an operator-pinned local bundle.
-// The bundle, including its dist directory, must remain immutable during Run.
+// The bundle, including its collector files, must remain immutable during Run.
 type Claude struct {
 	Worker
 	PluginDir string
@@ -23,7 +24,37 @@ type Claude struct {
 const collector = "dist/agents/claude-code/collect.mjs"
 const collectorArg = "${CLAUDE_PLUGIN_ROOT}/" + collector
 
-var pluginName = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview)?$`)
+const goLauncher = "bin/fancysauce"
+const claudeGoCommand = `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent claude-code`
+
+// The launcher silently skips platforms without a bundled collector.
+func checkGoBundle(root string) error {
+	exe := "fancysauce"
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	for _, name := range []string{goLauncher, filepath.Join("bin", runtime.GOOS+"-"+runtime.GOARCH, exe)} {
+		if err := checkCollector(root, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkCollector(root, name string) error {
+	path := filepath.Join(root, name)
+	entry, err := filepath.EvalSymlinks(path)
+	if err != nil || entry != path {
+		return errors.New("agent: missing or redirected collector")
+	}
+	info, err := os.Stat(entry)
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("agent: expected collector file")
+	}
+	return nil
+}
+
+var pluginName = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview|-staging)?$`)
 
 type hookGroup struct {
 	Matcher string
@@ -35,7 +66,7 @@ type hookGroup struct {
 
 type staged struct{ Name, Path string }
 
-func stage(dir string) (staged, error) {
+func stage(dir string, requireStop bool) (staged, error) {
 	var plugin staged
 	if dir == "" {
 		return plugin, errors.New("agent: missing Claude plugin directory")
@@ -47,14 +78,6 @@ func stage(dir string) (staged, error) {
 	root, err = filepath.EvalSymlinks(root)
 	if err != nil {
 		return plugin, err
-	}
-	entry, err := filepath.EvalSymlinks(filepath.Join(root, collector))
-	if err != nil || entry != filepath.Join(root, collector) {
-		return plugin, errors.New("agent: missing or redirected Claude collector")
-	}
-	info, err := os.Stat(entry)
-	if err != nil || !info.Mode().IsRegular() {
-		return plugin, errors.New("agent: expected Claude collector file")
 	}
 	file, err := os.Open(filepath.Join(root, ".claude-plugin", "plugin.json"))
 	if err != nil {
@@ -69,21 +92,45 @@ func stage(dir string) (staged, error) {
 		return plugin, errors.New("agent: expected a FancyTab Claude manifest")
 	}
 	selected := map[string]any{}
+	var folder string
 	for event, groups := range manifest.Hooks {
 		for _, group := range groups {
 			if group.Matcher != "" {
 				continue
 			}
 			for _, hook := range group.Hooks {
-				if hook.Type == "command" && hook.Command == "node" && slices.Equal(hook.Args, []string{collectorArg}) {
-					command := map[string]any{"type": "command", "command": "node", "args": []string{collectorArg}}
-					selected[event] = []any{map[string]any{"hooks": []any{command}}}
+				if hook.Type != "command" {
+					continue
 				}
+				command := map[string]any{"type": "command", "command": hook.Command}
+				var dir string
+				switch {
+				case hook.Command == "node" && slices.Equal(hook.Args, []string{collectorArg}):
+					dir = "dist"
+					command["args"] = []string{collectorArg}
+				case hook.Command == claudeGoCommand && len(hook.Args) == 0:
+					dir = "bin"
+				default:
+					continue
+				}
+				if folder != "" && folder != dir {
+					return plugin, errors.New("agent: inconsistent Claude collector formats")
+				}
+				folder = dir
+				selected[event] = []any{map[string]any{"hooks": []any{command}}}
 			}
 		}
 	}
-	if selected["SessionStart"] == nil || selected["UserPromptSubmit"] == nil {
+	if selected["SessionStart"] == nil || selected["UserPromptSubmit"] == nil || (requireStop && selected["Stop"] == nil) {
 		return plugin, errors.New("agent: missing Claude factory hooks")
+	}
+	if folder == "bin" {
+		err = checkGoBundle(root)
+	} else {
+		err = checkCollector(root, collector)
+	}
+	if err != nil {
+		return plugin, err
 	}
 	data, err := json.Marshal(map[string]any{"name": manifest.Name, "hooks": selected})
 	if err != nil {
@@ -98,7 +145,7 @@ func stage(dir string) (staged, error) {
 			os.RemoveAll(tmp)
 		}
 	}()
-	if err = os.Symlink(filepath.Join(root, "dist"), filepath.Join(tmp, "dist")); err != nil {
+	if err = os.Symlink(filepath.Join(root, folder), filepath.Join(tmp, folder)); err != nil {
 		return plugin, err
 	}
 	if err = os.Mkdir(filepath.Join(tmp, ".claude-plugin"), 0700); err != nil {
@@ -124,7 +171,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 	}
 	var plugin staged
 	if job.FactoryAttributionEnabled() {
-		plugin, err = stage(a.PluginDir)
+		plugin, err = stage(a.PluginDir, w.PersistSession)
 		if err != nil {
 			return result, err
 		}
@@ -143,9 +190,12 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		}
 		args := []string{
 			"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
-			"--model", w.Model, "--max-turns", "1", "--no-session-persistence",
+			"--model", w.Model, "--max-turns", "1",
 			"--setting-sources", "", "--strict-mcp-config", "--permission-mode", "dontAsk",
 			"--tools", "", "--await-initialize",
+		}
+		if !w.PersistSession {
+			args = append(args, "--no-session-persistence")
 		}
 		err := w.execute(ctx, "claude", args, env, func(s stream) error { return claudeTurn(s, plugin, prompt, &result, &ids) })
 		return ids, err

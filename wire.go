@@ -70,8 +70,11 @@ type Request struct {
 	RequestID  string `json:"requestId,omitempty"`
 	TurnID     string `json:"turnId,omitempty"`
 	ResponseID string `json:"responseId,omitempty"`
+	// EventUUID optionally correlates an exact Codex response with FancyTab.
+	EventUUID string `json:"eventUuid,omitempty"`
 }
 
+var eventUUID = regexp.MustCompile(`^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 var wireID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}$`)
 var refID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
@@ -93,9 +96,9 @@ func key(parts ...string) string {
 func (r Request) complete(provider string) bool {
 	switch provider {
 	case claude:
-		return validID(r.RequestID) && r.TurnID == "" && r.ResponseID == ""
+		return validID(r.RequestID) && r.TurnID == "" && r.ResponseID == "" && r.EventUUID == ""
 	case codex:
-		return validID(r.TurnID) && validID(r.ResponseID) && r.RequestID == ""
+		return validID(r.TurnID) && validID(r.ResponseID) && r.RequestID == "" && (r.EventUUID == "" || eventUUID.MatchString(r.EventUUID))
 	}
 	return false
 }

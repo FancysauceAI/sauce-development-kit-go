@@ -15,15 +15,32 @@ import (
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
 )
 
-// Codex requires a plugin installed and reviewed in the dedicated worker home.
+// Codex verifies either a reviewed plugin or an operator-pinned managed hook.
 // DisableRawEvents keeps session attribution without claiming response IDs.
 type Codex struct {
 	Worker
-	PluginID         string
+	PluginID string
+	// ManagedHook is the absolute wrapper path in the system hook policy.
+	// It is mutually exclusive with PluginID. The SDK never grants hook trust.
+	ManagedHook      string
 	DisableRawEvents bool
 }
 
-var pluginID = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview)?@[a-z0-9._-]+$`)
+var pluginID = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview|-staging)?@[a-z0-9._-]+$`)
+
+var managedPath = regexp.MustCompile(`^/[a-zA-Z0-9_./+-]+$`)
+
+type codexCollector struct {
+	plugin, managed string
+	requireStop     bool
+}
+
+func (c codexCollector) valid() bool {
+	if c.managed == "" {
+		return pluginID.MatchString(c.plugin)
+	}
+	return c.plugin == "" && managedPath.MatchString(c.managed) && filepath.Clean(c.managed) == c.managed && c.managed != "/"
+}
 
 // Run performs one read-only turn and returns the provider result and batch.
 func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string) (Result, error) {
@@ -32,19 +49,19 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 	if err != nil {
 		return result, err
 	}
-	var plugin string
+	var collector codexCollector
 	if job.FactoryAttributionEnabled() {
-		if !pluginID.MatchString(a.PluginID) {
-			return result, errors.New("agent: expected a FancyTab Codex plugin ID")
+		collector = codexCollector{plugin: a.PluginID, managed: a.ManagedHook, requireStop: w.PersistSession}
+		if !collector.valid() {
+			return result, errors.New("agent: expected either a FancyTab Codex plugin ID or an absolute managed hook path")
 		}
-		plugin = a.PluginID
 	}
 	if w.BaseURL == "" {
 		w.BaseURL = "https://api.openai.com/v1"
 	}
 	result.Batch, err = job.Codex(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		home := filepath.Join(w.Home, ".codex")
-		if plugin == "" {
+		if collector == (codexCollector{}) {
 			if err := os.MkdirAll(home, 0700); err != nil {
 				return fs.Result{}, err
 			}
@@ -57,7 +74,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 			"-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
 		}
 		err := w.execute(ctx, "codex", args, env, func(s stream) error {
-			return (&server{stream: s}).turn(w, plugin, prompt, !a.DisableRawEvents, &result, &ids)
+			return (&server{stream: s}).turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
 		})
 		return ids, err
 	})
@@ -65,11 +82,11 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 }
 
 type hook struct {
-	Source, SourcePath, EventName, PluginID string
-	HandlerType, Command, Matcher           string
-	TrustStatus, Status                     string
-	DisplayOrder                            int
-	Enabled, Async                          bool
+	Source, SourcePath, EventName, PluginID         string
+	HandlerType, Command, Matcher                   string
+	TrustStatus, Status, CurrentHash, ExecutionMode string
+	DisplayOrder                                    int
+	Enabled, Async, IsManaged                       bool
 }
 
 type codexReply struct {
@@ -82,26 +99,62 @@ type codexReply struct {
 	}
 }
 
-func (r codexReply) required(plugin string) (map[string]hook, error) {
-	if len(r.Data) != 1 || len(r.Data[0].Errors) != 0 {
+func (c codexCollector) matches(h hook) bool {
+	if c.managed != "" {
+		switch h.Source {
+		case "system", "mdm", "cloudRequirements", "cloudManagedConfig", "legacyManagedConfigFile", "legacyManagedConfigMdm":
+			return h.PluginID == "" && h.IsManaged && h.TrustStatus == "managed"
+		}
+		return false
+	}
+	return h.Source == "plugin" && h.PluginID == c.plugin && (h.TrustStatus == "trusted" || h.TrustStatus == "managed")
+}
+
+func (c codexCollector) command(h hook) bool {
+	if c.managed != "" {
+		event := strings.ToUpper(h.EventName[:1]) + h.EventName[1:]
+		return h.Command == c.managed+" "+event
+	}
+	root := filepath.Dir(h.SourcePath)
+	if h.Command == `node "`+filepath.Join(root, "dist/agents/codex/collect.mjs")+`"` {
+		return true
+	}
+	return (h.Command == `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent codex` ||
+		h.Command == `bash "`+filepath.Join(root, goLauncher)+`" collect --agent codex`) && checkGoBundle(root) == nil
+}
+
+func (r codexReply) required(collector codexCollector) (map[string]hook, error) {
+	if len(r.Data) != 1 || len(r.Data[0].Errors) != 0 || !collector.valid() {
 		return nil, errors.New("agent: cannot verify Codex hooks")
 	}
 	found := map[string]hook{}
 	for _, h := range r.Data[0].Hooks {
-		if h.PluginID != plugin || h.Source != "plugin" || (h.EventName != "sessionStart" && h.EventName != "userPromptSubmit") {
+		if h.EventName != "sessionStart" && h.EventName != "userPromptSubmit" && !(collector.requireStop && h.EventName == "stop") {
 			continue
 		}
-		want := `node "` + filepath.Join(filepath.Dir(h.SourcePath), "dist/agents/codex/collect.mjs") + `"`
-		if _, ok := found[h.EventName]; ok || !filepath.IsAbs(h.SourcePath) || h.Command != want || !h.Enabled || h.Async || h.Matcher != "" || h.HandlerType != "command" {
-			return nil, errors.New("agent: incompatible Codex hook")
+		if collector.managed != "" {
+			if !strings.HasPrefix(h.Command, collector.managed+" ") {
+				continue
+			}
+		} else if h.Source != "plugin" || h.PluginID != collector.plugin {
+			continue
 		}
-		if h.TrustStatus != "trusted" && h.TrustStatus != "managed" {
-			return nil, errors.New("agent: untrusted Codex hook, review it with /hooks in the worker home")
+		if !collector.matches(h) {
+			return nil, errors.New("agent: untrusted Codex hook, check the worker policy or /hooks")
+		}
+		if _, ok := found[h.EventName]; ok || !filepath.IsAbs(h.SourcePath) || !h.Enabled || h.Async || h.Matcher != "" || h.HandlerType != "command" || !collector.command(h) {
+			return nil, errors.New("agent: incompatible Codex hook")
 		}
 		found[h.EventName] = h
 	}
-	if len(found) != 2 {
+	if found["sessionStart"].Command == "" || found["userPromptSubmit"].Command == "" || (collector.requireStop && found["stop"].Command == "") {
 		return nil, errors.New("agent: missing Codex factory hooks")
+	}
+	start := found["sessionStart"]
+	for _, h := range found {
+		if h.Source != start.Source || h.SourcePath != start.SourcePath || (collector.plugin != "" && h.Command != start.Command) {
+			return nil, errors.New("agent: inconsistent Codex hook sources")
+		}
 	}
 	return found, nil
 }
@@ -114,7 +167,7 @@ type frame struct {
 	Params struct {
 		ThreadID, TurnID, ResponseID string
 		Run                          hook
-		Turn                         json.RawMessage
+		Turn, Usage, TokenUsage      json.RawMessage
 	}
 }
 
@@ -153,7 +206,7 @@ func (s *server) request(method string, params any) (*codexReply, error) {
 	}
 }
 
-func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Result, ids *fs.Result) error {
+func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEvents bool, out *Result, ids *fs.Result) error {
 	_, err := s.request("initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "factory_agent", "version": "0.1.0"},
 		"capabilities": map[string]bool{"experimentalApi": true},
@@ -165,12 +218,12 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 		return err
 	}
 	var reviewed, hooks map[string]hook
-	if plugin != "" {
+	if collector != (codexCollector{}) {
 		list, err := s.request("hooks/list", map[string]any{"cwds": []string{w.Dir}})
 		if err != nil {
 			return err
 		}
-		reviewed, err = list.required(plugin)
+		reviewed, err = list.required(collector)
 		if err != nil {
 			return err
 		}
@@ -179,7 +232,7 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 	}
 	start, err := s.request("thread/start", map[string]any{
 		"cwd": w.Dir, "model": w.Model, "modelProvider": "factory",
-		"ephemeral": true, "sandbox": "read-only", "approvalPolicy": "never",
+		"ephemeral": !w.PersistSession, "sandbox": "read-only", "approvalPolicy": "never",
 		"experimentalRawEvents": rawEvents,
 	})
 	if err != nil {
@@ -189,19 +242,19 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 	if thread == "" || start.ModelProvider != "factory" {
 		return errors.New("agent: unexpected Codex thread or model provider")
 	}
-	if plugin != "" {
+	if collector != (codexCollector{}) {
 		ids.SessionID = thread
 		list, err := s.request("hooks/list", map[string]string{"threadId": thread})
 		if err != nil {
 			return err
 		}
-		hooks, err = list.required(plugin)
+		hooks, err = list.required(collector)
 		if err != nil {
 			return err
 		}
 		for event, h := range hooks {
-			if reviewed[event].SourcePath != h.SourcePath {
-				return errors.New("agent: Codex plugin changed during startup")
+			if reviewed[event] != h {
+				return errors.New("agent: Codex hook changed during startup")
 			}
 		}
 	}
@@ -215,7 +268,7 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 		return errors.New("agent: missing Codex turn ID")
 	}
 	completed := map[string]bool{}
-	var requests []fs.Request
+	var responses codexResponses
 	for {
 		var f frame
 		if len(s.early) > 0 {
@@ -235,16 +288,20 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 		case "hook/completed":
 			r := p.Run
 			h, ok := hooks[r.EventName]
-			if !ok || p.TurnID != turn || r.Source != "plugin" || h.SourcePath != r.SourcePath || r.DisplayOrder != h.DisplayOrder {
+			if !ok || p.TurnID != turn || r.Source != h.Source || h.SourcePath != r.SourcePath || r.DisplayOrder != h.DisplayOrder {
 				continue
 			}
-			if r.Status != "completed" {
+			if r.Status != "completed" || (r.HandlerType != "" && r.HandlerType != "command") || r.ExecutionMode == "async" {
 				return errors.New("agent: Codex collector hook failed")
 			}
 			completed[r.EventName] = true
 		case "rawResponse/completed":
-			if rawEvents && p.TurnID == turn && p.ResponseID != "" {
-				requests = append(requests, fs.Request{TurnID: turn, ResponseID: p.ResponseID})
+			if rawEvents && p.TurnID == turn {
+				responses.add(turn, p.ResponseID, p.Usage)
+			}
+		case "thread/tokenUsage/updated":
+			if rawEvents && p.TurnID == turn {
+				responses.checkpoint(p.TokenUsage)
 			}
 		case "turn/completed":
 			var final struct {
@@ -257,10 +314,13 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 			if final.ID != turn {
 				continue
 			}
-			if len(completed) != len(hooks) {
-				return errors.New("agent: missing Codex collector hook completion")
+			for event := range hooks {
+				// A failed turn may not invoke Stop. Keep any native response IDs.
+				if !completed[event] && (event != "stop" || final.Status == "completed") {
+					return errors.New("agent: missing Codex collector hook completion")
+				}
 			}
-			ids.Requests = requests
+			ids.Requests = responses.requests(thread, final.Status == "completed")
 			out.Native = slices.Clone(p.Turn)
 			var messages []string
 			for _, item := range final.Items {
