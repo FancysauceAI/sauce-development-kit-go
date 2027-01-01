@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -38,7 +39,7 @@ func TestFactoryOutboxRestart(t *testing.T) {
 			}
 			runStep(t, f, "first")
 			info, err := os.Stat(dir)
-			if err != nil || info.Mode().Perm() != 0700 {
+			if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0700) {
 				t.Fatal("expected private outbox", err)
 			}
 			files, err := os.ReadDir(dir)
@@ -46,7 +47,7 @@ func TestFactoryOutboxRestart(t *testing.T) {
 				t.Fatal("missing batch on return", err)
 			}
 			info, err = files[0].Info()
-			if err != nil || info.Mode().Perm() != 0600 {
+			if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 				t.Fatal("expected private file", err)
 			}
 			data, err := os.ReadFile(filepath.Join(dir, files[0].Name()))
@@ -57,7 +58,11 @@ func TestFactoryOutboxRestart(t *testing.T) {
 			if err := c.ForceFlush(t.Context()); !errors.As(err, &failure) || failure.StatusCode != status || !warned.Load() {
 				t.Fatalf("expected HTTP %d and warning, got %v", status, err)
 			}
-			runStep(t, f, "second")
+			second, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "another", Namespace: "pool", InstallID: "install"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runStep(t, second, "second")
 			if err := c.Shutdown(t.Context()); err == nil || calls.Load() != 1 {
 				t.Fatal("sender did not pause", err)
 			}
