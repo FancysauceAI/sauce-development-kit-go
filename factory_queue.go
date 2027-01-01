@@ -24,6 +24,7 @@ type factoryQueue struct {
 
 	mu                     sync.Mutex
 	pending, active        []*queuedRun
+	memory                 int // Waiting batches with no durable copy.
 	last                   uint64
 	changed                chan struct{}
 	cancel                 context.CancelFunc
@@ -60,11 +61,12 @@ func (q *factoryQueue) enqueue(b Batch) {
 		q.fail(errors.New("fancysauce: factory run finished after shutdown began"))
 		return
 	}
-	full := q.dir == "" && len(q.pending) == factoryQueueLimit
+	full := run.file == "" && q.memory == factoryQueueLimit
 	if full {
-		q.pending[0] = nil
-		q.pending = q.pending[1:]
-		q.failure = errors.New("fancysauce: factory queue full, dropped oldest waiting batch")
+		i := slices.IndexFunc(q.pending, func(r *queuedRun) bool { return r.file == "" })
+		q.pending = slices.Delete(q.pending, i, i+1)
+		q.memory--
+		q.failure = errors.New("fancysauce: factory queue full, dropped oldest in-memory batch")
 	}
 	q.append(run)
 	if q.cancel == nil && q.paused == nil {
@@ -78,6 +80,9 @@ func (q *factoryQueue) enqueue(b Batch) {
 }
 
 func (q *factoryQueue) append(run *queuedRun) {
+	if run.file == "" {
+		q.memory++
+	}
 	q.last++
 	run.seq = q.last
 	q.pending = append(q.pending, run)
@@ -112,6 +117,9 @@ func (q *factoryQueue) run(ctx context.Context) {
 				break
 			}
 			count += n
+			if r.file == "" {
+				q.memory--
+			}
 			q.active = append(q.active, r)
 			q.pending[0] = nil
 			q.pending = q.pending[1:]

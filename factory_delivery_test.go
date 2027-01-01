@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -251,6 +253,17 @@ func TestFactoryFlushBoundary(t *testing.T) {
 }
 
 func TestFactoryConcurrentJobsAndOverflow(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { checkOverflow(t, "") })
+	t.Run("failed outbox", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		checkOverflow(t, path)
+	})
+}
+
+func checkOverflow(t *testing.T, dir string) {
 	started, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
@@ -269,7 +282,11 @@ func TestFactoryConcurrentJobsAndOverflow(t *testing.T) {
 		w.WriteHeader(204)
 	})
 	var warned atomic.Bool
-	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, Warn: func(string) { warned.Store(true) }})
+	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryOutbox: dir, Warn: func(msg string) {
+		if strings.Contains(msg, "queue full") {
+			warned.Store(true)
+		}
+	}})
 	runStep(t, f, "active")
 	select {
 	case <-started:
