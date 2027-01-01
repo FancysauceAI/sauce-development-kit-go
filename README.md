@@ -1,0 +1,155 @@
+# FancySauce SDK for Go
+
+[![CI](https://github.com/FancysauceAI/sauce-development-kit-go/actions/workflows/ci.yml/badge.svg)](https://github.com/FancysauceAI/sauce-development-kit-go/actions/workflows/ci.yml)
+
+Attribute OpenAI and Anthropic usage to the customers, products and features that drove it. Record billed provider batch results or connect Claude Code and Codex worker calls to jobs in your scheduler.
+
+## Install
+
+Use Go 1.24 or later. The SDK depends on OpenTelemetry. Choose the provider clients your application uses.
+
+```sh
+go get github.com/FancysauceAI/sauce-development-kit-go
+```
+
+## Instrument a provider
+
+Initialize a client once per application configuration. The example below turns off prompt and response capture. The default is **full content capture**. Use separate keys for FancySauce and the model provider.
+
+```go
+package main
+
+import (
+    "context"
+    "log"
+    "net/http"
+    "os"
+
+    "github.com/FancysauceAI/sauce-development-kit-go"
+    "github.com/openai/openai-go/v3"
+    "github.com/openai/openai-go/v3/option"
+    "github.com/openai/openai-go/v3/responses"
+)
+
+func main() {
+    fancy, err := fancysauce.Init(fancysauce.Config{
+        APIKey: os.Getenv("FANCYSAUCE_API_KEY"),
+        Name: "support",
+        Content: fancysauce.ContentNone,
+        Attribution: fancysauce.Attribution{"environment": "production"},
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer func() {
+        if err := fancy.Shutdown(context.Background()); err != nil {
+            log.Print(err)
+        }
+    }()
+
+    client := openai.NewClient(option.WithHTTPClient(&http.Client{
+        Transport: fancy.InstrumentOpenAI(nil),
+    }))
+    ctx := fancy.Attribute(context.Background(), fancysauce.Attribution{
+        "customer": "acme",
+        "feature": "summarize",
+    })
+    _, err = client.Responses.New(ctx, responses.ResponseNewParams{
+        Model: os.Getenv("OPENAI_MODEL"),
+        Input: responses.ResponseNewParamsInputUnion{OfString: openai.String("Summarize this case.")},
+    })
+    if err != nil {
+        log.Print(err)
+    }
+}
+```
+
+For Anthropic, use `github.com/anthropics/anthropic-sdk-go` and its `option` package.
+
+```go
+client := anthropic.NewClient(option.WithHTTPClient(&http.Client{
+    Transport: fancy.InstrumentAnthropic(nil),
+}))
+```
+
+Pass your existing transport in place of `nil` to preserve its settings. The [official client tests](integration/clients_test.go) exercise both providers using local HTTP endpoints. Each provider controls its own model credentials and retries. Instrumentation observes each HTTP attempt. It forwards the original request and response, including streaming bodies. Read the response to the end and close it so that usage is available. Request `stream_options.include_usage` for streamed OpenAI Chat Completions.
+
+| Client | Observed operations |
+| --- | --- |
+| OpenAI | Responses, Chat Completions, Completions, Embeddings |
+| Anthropic | Messages |
+| Claude Code and Codex | [Agent execution with collector hooks](agent/README.md) |
+
+The transport inspects up to 2 MiB per JSON document or server-sent event. Oversized records can lack attribution details or usage. It captures text and supported tool parts. Binary media and hidden reasoning are outside the content format.
+
+## Attribution scopes
+
+Pass the returned Go context to the operation. Each scope is independent and can be shared with child goroutines. From lowest to highest precedence, the layers are `Config.Attribution`, `fancy.Attribute(ctx, values)`, transport defaults and `fancy.Override(ctx, values)`.
+
+```go
+ctx = fancy.Attribute(ctx, fancysauce.Attribution{"member": "user-42", "conversation": "thread-9"})
+ctx = fancy.Metadata(ctx, fancysauce.Attribution{"variant": "B"})
+transport := fancy.InstrumentOpenAI(nil, fancysauce.Attribution{"product": "support"})
+oneCall := fancy.Override(ctx, fancysauce.Attribution{"feature": "triage"})
+```
+
+Use `ReplaceAttribution` to change the scoped bag or `EndAttribution` to remove category keys. Returning to a parent context restores that scope. Calling `EndAttribution(ctx)` clears all scoped values. Initialization defaults remain in effect.
+
+Keys are lowercased and underscores become hyphens. Valid category keys have 1–40 ASCII lowercase letters, digits or hyphens. Values are strings, finite numbers, integers or booleans. Duplicate normalized keys use the first valid key in lexical order. Values are limited to 200 UTF-16 units. Overlong identities are dropped. `member` maps to a lowercased email or a user ID and `conversation` sets both session and conversation IDs. Metadata stays separate.
+
+## OpenTelemetry and privacy
+
+The SDK uses a private tracer provider by default. Set `Config.TracerProvider` to attach to a host-owned Go SDK provider. FancySauce exports only spans from this client's tracer. `fancy.Tracer()` lets Go GenAI integrations create custom spans with the same attribution. Use `fancy.AITelemetry()` for libraries that also need explicit input and output recording flags. A parent span in the passed context supplies its trace and parent IDs. No global provider or context manager is replaced.
+
+- Set `Config.Content` to `ContentNone` to suppress message content. With `ContentFull`, set `Config.Redact` to a function of type `func(value, key string) (string, error)`. It runs on serialized inputs, outputs and system instructions at export. An error or panic drops that attribute. Each surviving attribute is capped at 256 KiB on a UTF-8 boundary.
+- Redaction applies to the FancySauce exporter. Other processors on a shared tracer provider can observe the original span. Keep sensitive data out of attribute names, identities, custom attributes and metadata.
+- `Config.Warn` accepts a diagnostic callback. Warnings are deduplicated. Enable `Config.Debug` to log normalized key names without their values. The default uses Go's standard logger.
+- `Config.Endpoint` defaults to `https://ingest.fancysauce.ai`. Traces use gzip-compressed OTLP JSON and bearer authentication at `POST /v1/traces`. Plain HTTP is limited to loopback. The exporter splits oversized multi-span requests on HTTP 413.
+- Normal spans are queued asynchronously with a 512-span queue and batches of up to 64. Call `ForceFlush(ctx)` at a delivery boundary or `Shutdown(ctx)` on exit. Closing a client detaches its processor and leaves a host-owned provider running.
+
+## Provider batch results
+
+Call `RecordBatchResult` once per billed result. Use the provider's stable batch ID and your original custom ID. These produce the same trace and span identifiers as the [TypeScript SDK](https://github.com/FancysauceAI/sauce-development-kit). Only usage and attribution are recorded. Input tokens exclude cache reads and writes.
+
+```go
+err := fancy.RecordBatchResult(ctx, fancysauce.BatchResult{
+    Provider: "anthropic", BatchID: batchID, CustomID: requestID, Model: model,
+    Usage: fancysauce.BatchResultUsage{InputTokens: 1200, OutputTokens: 80},
+    Attribution: fancysauce.Attribution{"customer": "acme"},
+})
+```
+
+Batch results are buffered in groups of 64. Flush after the last result. A failed batch export is reported on subsequent recording and flushing calls. Keep the original results so your application can resume with a new client.
+
+## Agent factories
+
+The [agent package](agent/README.md) runs Claude Code or Codex with a provisioned collector. Use the same initialized client. A deployment identifies a registered host and worker installation. The integration ID defaults to `Config.Name`.
+
+```go
+factory, err := fancy.Factory(deployment)
+if err != nil {
+    return err
+}
+job := factory.Job(runID)
+out, workerErr := builder.Run(ctx, job, fancysauce.Step{
+    Name: "build", Visit: visit, Attempt: attempt, LaunchID: launchID,
+}, prompt)
+if len(out.Batch.Events) > 0 {
+    record(out.Batch)
+}
+return workerErr
+```
+
+The caller provides `record`, chooses the provider and owns retries, concurrency, persistence and recovery. Visit and attempt default to one and can arrive in any order. Omit the launch ID for a fresh one. Use `factory.Run` for a callback-scoped job. The [offline example](examples/agents/main.go) shows the lower-level `job.Claude` and `job.Codex` callbacks with synthetic worker results.
+
+```sh
+go run ./examples/agents
+```
+
+Factory evidence includes the launch, original session and exact provider IDs when available. A session on its own cannot establish request ownership. Keep application labels outside the factory payload. Choose one writer for each execution.
+
+Call `factory.Send(ctx, batch)` explicitly to post JSON to `/v1/factory-runs`. It uses the initialized tenant key, requires a registered integration and host, and expects HTTP 204. Split payloads above 250 records or 512 KiB. A delivery failure never reruns a worker. Trace flushing does not submit factory data.
+
+## Development
+
+See [Contributing](CONTRIBUTING.md), [Security](SECURITY.md) and the [Apache 2.0 license](LICENSE).

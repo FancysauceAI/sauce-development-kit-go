@@ -1,0 +1,191 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	fs "github.com/FancysauceAI/sauce-development-kit-go"
+)
+
+type recorder struct{ bytes.Buffer }
+
+func (*recorder) Close() error { return nil }
+
+func script(lines ...string) (stream, *recorder) {
+	input := &recorder{}
+	return stream{input, bufio.NewScanner(strings.NewReader(strings.Join(lines, "\n")))}, input
+}
+
+func TestClaudeCollectorOnly(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, ".claude-plugin", "plugin.json")
+	script := filepath.Join(dir, collector)
+	for _, file := range []string{script, manifest} {
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(script, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	group := `[{"hooks":[{"type":"command","command":"node","args":["` + collectorArg + `"]},{"type":"command","command":"extra"}]}]`
+	body := `{"name":"fancysauce-savings","skills":"extra","hooks":{"SessionStart":` + group + `,"UserPromptSubmit":` + group + `}}`
+	if err := os.WriteFile(manifest, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plugin, err := stage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(plugin.Path)
+	data, err := os.ReadFile(filepath.Join(plugin.Path, ".claude-plugin", "plugin.json"))
+	if err != nil || bytes.Contains(data, []byte("extra")) || bytes.Count(data, []byte(collectorArg)) != 2 {
+		t.Fatalf("unexpected staged manifest %s (%v)", data, err)
+	}
+	if err := os.WriteFile(manifest, []byte(strings.Replace(body, collectorArg, "other", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stage(dir); err == nil {
+		t.Fatal("accepted changed collector command")
+	}
+}
+
+func TestClaudeRequiresPluginBeforePrompt(t *testing.T) {
+	s, writes := script(`{"type":"control_response","response":{"request_id":"startup","subtype":"success","response":{"plugins_applied":false}}}`)
+	if err := claudeTurn(s, staged{"example", "fixture"}, "private", &Result{}, &fs.Result{}); err == nil || strings.Contains(writes.String(), "private") {
+		t.Fatal("negative acknowledgement must withhold the prompt")
+	}
+}
+
+func TestClaudeMatchesTopLevelRequests(t *testing.T) {
+	s, _ := script(
+		`{"type":"control_response","response":{"request_id":"startup","subtype":"success","response":{"plugins_applied":true}}}`,
+		`{"type":"system","subtype":"init","session_id":"session","plugins":[{"name":"example","path":"fixture"}]}`,
+		`{"type":"assistant","session_id":"other","parent_tool_use_id":null,"request_id":"other"}`,
+		`{"type":"assistant","session_id":"session","parent_tool_use_id":"tool","request_id":"nested"}`,
+		`{"type":"assistant","session_id":"session","parent_tool_use_id":null,"request_id":"req-a"}`,
+		`{"type":"result","subtype":"success","session_id":"session","result":"hello"}`,
+	)
+	var out Result
+	var ids fs.Result
+	if err := claudeTurn(s, staged{"example", "fixture"}, "prompt", &out, &ids); err != nil {
+		t.Fatal(err)
+	}
+	if out.Text != "hello" || !json.Valid(out.Native) || ids.SessionID != "session" || !slices.Equal(ids.Requests, []fs.Request{{RequestID: "req-a"}}) {
+		t.Fatal("wrong result or identities")
+	}
+}
+
+func TestCodexTurn(t *testing.T) {
+	const plugin = "fancysauce-savings@test"
+	root := t.TempDir()
+	path := filepath.Join(root, "hooks.json")
+	command := `node "` + filepath.Join(root, "dist/agents/codex/collect.mjs") + `"`
+	makeHook := func(name string) hook {
+		return hook{Source: "plugin", PluginID: plugin, SourcePath: path, EventName: name, Enabled: true, HandlerType: "command", Command: command, TrustStatus: "trusted", Status: "completed"}
+	}
+	session, prompt := makeHook("sessionStart"), makeHook("userPromptSubmit")
+	encode := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	events := []string{
+		`{"id":1,"result":{}}`,
+		`{"id":2,"result":{"data":[{"hooks":` + encode([]hook{session, prompt}) + `,"errors":[]}]}}`,
+		`{"id":3,"result":{"thread":{"id":"thread"},"modelProvider":"factory"}}`,
+		`{"id":4,"result":{"data":[{"hooks":` + encode([]hook{session, prompt}) + `,"errors":[]}]}}`,
+		`{"method":"hook/completed","params":{"threadId":"thread","turnId":"turn","run":` + encode(session) + `}}`,
+		`{"id":5,"result":{"turn":{"id":"turn"}}}`,
+		`{"method":"hook/completed","params":{"threadId":"thread","turnId":"turn","run":` + encode(prompt) + `}}`,
+		`{"method":"rawResponse/completed","params":{"threadId":"thread","turnId":"ignored","responseId":"wrong"}}`,
+		`{"method":"rawResponse/completed","params":{"threadId":"thread","turnId":"turn","responseId":"resp"}}`,
+		`{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[{"type":"agentMessage","text":"hello"}]}}}`,
+	}
+	for _, tc := range []struct {
+		name             string
+		index            int
+		old, new         string
+		reject, withhold bool
+	}{
+		{name: "trusted"},
+		{name: "untrusted", index: 1, old: "trusted", new: "untrusted", reject: true, withhold: true},
+		{name: "modified", index: 3, old: "collect.mjs", new: "other.mjs", reject: true, withhold: true},
+		{name: "failed hook", index: 6, old: "completed", new: "failed", reject: true},
+		{name: "wrong thread", index: 6, old: `"thread"`, new: `"other"`, reject: true},
+		{name: "no response ID", index: 8, old: "responseId", new: "itemId"},
+		{name: "raw events disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := slices.Clone(events)
+			lines[tc.index] = strings.ReplaceAll(lines[tc.index], tc.old, tc.new)
+			s, writes := script(lines...)
+			var out Result
+			var ids fs.Result
+			err := (&server{stream: s}).turn(Worker{Model: "test", Dir: root}, plugin, "private", tc.name != "raw events disabled", &out, &ids)
+			if (err != nil) != tc.reject || strings.Contains(writes.String(), "private") == tc.withhold {
+				t.Fatalf("error or prompt mismatch: %v", err)
+			}
+			if tc.reject && len(ids.Requests) > 0 {
+				t.Fatal("claimed unverified response")
+			}
+			if tc.reject {
+				return
+			}
+			if out.Text != "hello" || !json.Valid(out.Native) || ids.SessionID != "thread" {
+				t.Fatal("unexpected response")
+			}
+			if tc.name == "trusted" {
+				if !slices.Equal(ids.Requests, []fs.Request{{TurnID: "turn", ResponseID: "resp"}}) {
+					t.Fatal(ids.Requests)
+				}
+			} else if len(ids.Requests) != 0 {
+				t.Fatal("unexpected request")
+			}
+		})
+	}
+}
+
+func TestWorkerIsolationAndCancellation(t *testing.T) {
+	if os.Getenv("AGENT_TEST_CHILD") == "yes" {
+		fmt.Println(os.Getenv("FANCYSAUCE_API_KEY") == "")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	t.Setenv("FANCYSAUCE_API_KEY", "fs_test_parent")
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := Worker{Home: t.TempDir(), Dir: t.TempDir(), Timeout: 10 * time.Second}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = w.execute(ctx, bin, []string{"-test.run=^TestWorkerIsolationAndCancellation$"}, []string{"AGENT_TEST_CHILD=yes"}, func(s stream) error {
+		var isolated bool
+		if _, err := s.read(&isolated); err != nil {
+			return err
+		}
+		if !isolated {
+			t.Error("worker inherited SDK key")
+		}
+		cancel()
+		_, err := s.read(&isolated)
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

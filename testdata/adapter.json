@@ -1,0 +1,165 @@
+{
+  "events": [
+    {
+      "v": 2,
+      "tenantId": "tenant-a",
+      "integrationId": "scheduler",
+      "host": "pool-1",
+      "eventKey": "f2fa3af5b5bce11f471ad91fe8926ee3b31c8075a75c7e607538b601998c3ab5",
+      "observation": {
+        "jobId": "job-42",
+        "stepId": "build/1",
+        "attempt": 1,
+        "status": "failed",
+        "role": "agent",
+        "links": [
+          {
+            "kind": "handoff",
+            "integrationId": "dispatch",
+            "host": "pool-0",
+            "executionId": "job-41"
+          },
+          {
+            "kind": "original_session",
+            "source": "claude-code",
+            "installId": "install-1",
+            "id": "session-a"
+          }
+        ]
+      }
+    },
+    {
+      "v": 2,
+      "tenantId": "tenant-a",
+      "integrationId": "scheduler",
+      "host": "pool-1",
+      "eventKey": "4409484af5d2c62271c11fffbc9271f6f7a4df28b39171c32597a12f6ed4e64a",
+      "observation": {
+        "jobId": "job-42",
+        "stepId": "build/1",
+        "attempt": 2,
+        "status": "completed",
+        "role": "agent",
+        "links": [
+          {
+            "kind": "handoff",
+            "integrationId": "dispatch",
+            "host": "pool-0",
+            "executionId": "job-41"
+          },
+          {
+            "kind": "original_session",
+            "source": "claude-code",
+            "installId": "install-1",
+            "id": "session-a"
+          }
+        ]
+      }
+    },
+    {
+      "v": 2,
+      "tenantId": "tenant-a",
+      "integrationId": "scheduler",
+      "host": "pool-1",
+      "eventKey": "2344e90f2bc048ca297b5e4b24eeb6b8b6e66c1be89bc7d184ec3b2c83fe28cc",
+      "observation": {
+        "jobId": "job-42",
+        "stepId": "review/1",
+        "attempt": 1,
+        "status": "completed",
+        "role": "agent",
+        "links": [
+          {
+            "kind": "handoff",
+            "integrationId": "dispatch",
+            "host": "pool-0",
+            "executionId": "job-41"
+          },
+          {
+            "kind": "original_session",
+            "source": "codex-cli",
+            "installId": "install-1",
+            "id": "thread-c"
+          }
+        ]
+      }
+    }
+  ],
+  "evidence": [
+    {
+      "v": 1,
+      "kind": "launch",
+      "tenantId": "tenant-a",
+      "integrationId": "scheduler",
+      "host": "pool-1",
+      "eventKey": "bc11f50f98b297ac0fbade8fda07887916597776e9c9e2355589e9471ee91058",
+      "jobId": "job-42",
+      "stepId": "build/1",
+      "attempt": 1,
+      "launchId": "6384ae4bff653e9a0da658d2aaadfbb0ca12cdb3fdafed1b943844a50bcadd9e",
+      "provider": "claude-code",
+      "installId": "install-1"
+    },
+    {
+      "v": 1,
+      "kind": "launch",
+      "tenantId": "tenant-a",
+      "integrationId": "scheduler",
+      "host": "pool-1",
+      "eventKey": "93345fe17aecbed80ca36e8c59e2c69c652249416ddbceab47a7d5cc6cc38343",
+      "jobId": "job-42",
+      "stepId": "build/1",
+      "attempt": 2,
+      "launchId": "57bc31028a4aca3b29f27abac09fc2877717963b1ae9e5dafd338b36c5afcba5",
+      "provider": "claude-code",
+      "installId": "install-1"
+    },
+    {
+      "v": 1,
+      "kind": "request",
+      "tenantId": "tenant-a",
+      "integrationId": "scheduler",
+      "host": "pool-1",
+      "eventKey": "2a078c58c620f087f322108cd64aa8c3a601ce83205cc6c00a27d0366ef3d558",
+      "jobId": "job-42",
+      "stepId": "build/1",
+      "attempt": 2,
+      "launchId": "57bc31028a4aca3b29f27abac09fc2877717963b1ae9e5dafd338b36c5afcba5",
+      "provider": "claude-code",
+      "installId": "install-1",
+      "sessionId": "session-a",
+      "requestId": "req-b"
+    },
+    {
+      "v": 1,
+      "kind": "launch",
+      "tenantId": "tenant-a",
+      "integrationId": "scheduler",
+      "host": "pool-1",
+      "eventKey": "c54e169ce6ec2d8c14f7ec275acd7ae34ebcec8487a05cc4fc40997293b7a91f",
+      "jobId": "job-42",
+      "stepId": "review/1",
+      "attempt": 1,
+      "launchId": "6a6380e25c89efe51fc87c924341ee6d66da1b5745ef78e75cdf162343c28d94",
+      "provider": "codex-cli",
+      "installId": "install-1"
+    },
+    {
+      "v": 1,
+      "kind": "request",
+      "tenantId": "tenant-a",
+      "integrationId": "scheduler",
+      "host": "pool-1",
+      "eventKey": "725e2a0122b2a7e485c9ef09427abbaf98cacc62b57b2d8de1a1248fd6cf0551",
+      "jobId": "job-42",
+      "stepId": "review/1",
+      "attempt": 1,
+      "launchId": "6a6380e25c89efe51fc87c924341ee6d66da1b5745ef78e75cdf162343c28d94",
+      "provider": "codex-cli",
+      "installId": "install-1",
+      "sessionId": "thread-c",
+      "turnId": "turn-c",
+      "responseId": "resp-c"
+    }
+  ]
+}

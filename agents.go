@@ -1,0 +1,176 @@
+package fancysauce
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	claude = "claude-code"
+	codex  = "codex-cli"
+)
+
+// Deployment identifies a registered worker. IntegrationID defaults to Config.Name.
+type Deployment struct {
+	TenantID, IntegrationID, Host, Namespace, InstallID string
+}
+
+type Factory struct {
+	client               *Client
+	scope                Scope
+	namespace, installID string
+}
+
+type Job struct {
+	factory *Factory
+	expired *atomic.Bool
+	id      string
+}
+
+type Handoff struct {
+	IntegrationID, Host, ExecutionID string
+}
+
+// Step identifies one execution. Zero visit and attempt default to one.
+// Omit LaunchID to generate a new ID for this invocation.
+type Step struct {
+	Name                   string
+	Visit, Attempt         int
+	LaunchID, ParentStepID string
+	Handoff                *Handoff
+}
+
+// Result contains only the identities observed by the worker for one session.
+type Result struct {
+	SessionID string
+	Requests  []Request
+}
+
+// Invoke runs the client's worker with the supplied environment additions.
+// Return any observed identities even if the provider reports an error.
+type Invoke func(context.Context, []string) (Result, error)
+
+func (client *Client) Factory(c Deployment) (*Factory, error) {
+	if client == nil || client.post == nil {
+		return nil, errors.New("fancysauce: call Init first")
+	}
+	if client.closed.Load() {
+		return nil, errClosed
+	}
+	if c.IntegrationID == "" {
+		c.IntegrationID = client.name
+	}
+	if !validID(c.TenantID) || !validID(c.IntegrationID) || !validID(c.InstallID) ||
+		strings.TrimSpace(c.Host) == "" || !refID.MatchString(c.Namespace) {
+		return nil, errors.New("fancysauce: invalid scope, namespace or installation")
+	}
+	return &Factory{
+		client:    client,
+		scope:     Scope{TenantID: c.TenantID, IntegrationID: c.IntegrationID, Host: deliveryHost(c.Host)},
+		namespace: c.Namespace,
+		installID: c.InstallID,
+	}, nil
+}
+
+func (f *Factory) Job(id string) Job { return Job{factory: f, id: id} }
+
+// Run scopes a job handle to the supplied callback. Use Job for longer-lived jobs.
+func (f *Factory) Run(id string, work func(Job) error) error {
+	if f == nil || f.client == nil || f.client.closed.Load() {
+		return errClosed
+	}
+	if work == nil || !refID.MatchString(id) {
+		return errors.New("fancysauce: invalid job or callback")
+	}
+	job := f.Job(id)
+	job.expired = new(atomic.Bool)
+	defer job.expired.Store(true)
+	return work(job)
+}
+
+// Claude invokes the worker once. A worker error can accompany a nonempty batch.
+func (j Job) Claude(ctx context.Context, step Step, invoke Invoke) (Batch, error) {
+	return j.run(ctx, step, claude, invoke)
+}
+
+// Codex invokes the worker once. A worker error can accompany a nonempty batch.
+func (j Job) Codex(ctx context.Context, step Step, invoke Invoke) (Batch, error) {
+	return j.run(ctx, step, codex, invoke)
+}
+
+func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke) (Batch, error) {
+	if err := ctx.Err(); err != nil {
+		return Batch{}, err
+	}
+	if j.factory == nil || j.factory.client == nil || j.factory.client.closed.Load() || (j.expired != nil && j.expired.Load()) {
+		return Batch{}, errClosed
+	}
+	if invoke == nil {
+		return Batch{}, errors.New("fancysauce: missing worker")
+	}
+	if step.Visit == 0 {
+		step.Visit = 1
+	}
+	if step.Attempt == 0 {
+		step.Attempt = 1
+	}
+	if step.LaunchID == "" {
+		step.LaunchID = rand.Text()
+	}
+	if !refID.MatchString(j.id) || !refID.MatchString(step.Name) || !refID.MatchString(step.LaunchID) ||
+		step.Visit < 1 || int64(step.Visit) > 1<<53-1 || step.Attempt < 1 || int64(step.Attempt) > 1<<53-1 {
+		return Batch{}, errors.New("fancysauce: invalid job, step, attempt or launch")
+	}
+	stepID := step.Name + "/" + strconv.Itoa(step.Visit)
+	if step.ParentStepID != "" && (!validID(step.ParentStepID) || step.ParentStepID == stepID) {
+		return Batch{}, errors.New("fancysauce: invalid parent step")
+	}
+	scope := j.factory.scope
+	obs := Observation{
+		JobID: j.id, StepID: stepID, ParentStepID: step.ParentStepID,
+		Attempt: step.Attempt, Role: "agent",
+	}
+	if h := step.Handoff; h != nil {
+		host := deliveryHost(h.Host)
+		if !validID(h.IntegrationID) || strings.TrimSpace(h.Host) == "" || !validID(h.ExecutionID) ||
+			(host == scope.Host && h.IntegrationID == scope.IntegrationID && h.ExecutionID == j.id) {
+			return Batch{}, errors.New("fancysauce: invalid handoff")
+		}
+		obs.Links = append(obs.Links, Link{Kind: "handoff", IntegrationID: h.IntegrationID, Host: host, ExecutionID: h.ExecutionID})
+	}
+	launch := Evidence{
+		Scope: scope, Version: 1, Kind: "launch",
+		JobID: j.id, StepID: stepID, Attempt: step.Attempt,
+		LaunchID: step.LaunchID, Provider: provider, InstallID: j.factory.installID,
+		EventKey: key("launch", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID),
+	}
+	env := []string{
+		"FANCYSAUCE_FACTORY_NAMESPACE=" + j.factory.namespace,
+		"FANCYSAUCE_FACTORY_RUN_ENV=SOUS_RUN_ID", "SOUS_RUN_ID=" + j.id,
+		"FANCYSAUCE_FACTORY_LAUNCH_ENV=SOUS_LAUNCH_ID", "SOUS_LAUNCH_ID=" + step.LaunchID,
+	}
+	obs.StartedAt = time.Now().UTC()
+	result, err := invoke(ctx, env)
+	obs.EndedAt = time.Now().UTC()
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		obs.Status = "cancelled"
+	case err != nil:
+		obs.Status = "failed"
+	default:
+		obs.Status = "completed"
+	}
+	if validID(result.SessionID) {
+		obs.Links = append(obs.Links, Link{Kind: "original_session", Source: provider, InstallID: launch.InstallID, ID: result.SessionID})
+	}
+	event := Event{
+		Scope: scope, Version: 2, Observation: obs,
+		EventKey: key("finish", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID),
+	}
+	return Batch{Events: []Event{event}, Evidence: evidence(launch, result)}, err
+}
