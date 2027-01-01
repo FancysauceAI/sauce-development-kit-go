@@ -1,5 +1,5 @@
 // Package agent runs one isolated Claude Code or Codex turn with an optional
-// FancyTab collector. It never installs plugins, grants trust or sends telemetry.
+// FancyTab collector. The job client handles factory delivery.
 package agent
 
 import (

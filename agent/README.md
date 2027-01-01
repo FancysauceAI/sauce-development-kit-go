@@ -6,11 +6,11 @@ The optional `agent` package wraps a single Claude Code or Codex invocation. Con
 import "github.com/FancysauceAI/sauce-development-kit-go/agent"
 ```
 
-## When another adapter owns attribution
+## Automatic delivery
 
-With [`DisableFactoryAttribution: true`](../README.md#run-agents-without-sdk-factory-attribution), omit `Claude.PluginDir`, `Codex.PluginID` and `Codex.ManagedHook`. The SDK skips Claude plugin staging, Codex hook checks and raw response subscriptions. It adds no factory references. The CLI can still run hooks already configured in the worker home. Use a clean home if you want no hooks. Provider credentials, worker isolation, timeouts and session validation still apply.
+`Claude.Run` and `Codex.Run` queue each nonempty batch through the job's client, including partial results from failed or canceled turns. Use `out.Text` and `out.Native` in your application. Only `out.Batch` goes to the receiver. The lower-level `job.Claude` and `job.Codex` callbacks use the same queue.
 
-When switching to SDK attribution, stop the other writer for **new executions**. Let it finish runs it already owns. Keep the collector enabled. The SDK returns a batch for the coordinator to save and submit with `factory.Send`. Retry delivery of the saved batch without repeating the agent turn.
+Call `ForceFlush(ctx)` at a delivery boundary and `Shutdown(ctx)` on exit with a fresh, bounded context. Set `Config.FactoryOutbox` for restart recovery. See [delivery and recovery](../README.md#delivery-and-recovery) for warnings, retry behavior and manual imports.
 
 ## Collecting usage
 
@@ -29,9 +29,6 @@ builder := agent.Claude{
     PluginDir: pinnedCollectorDir,
 }
 out, err := builder.Run(ctx, job, fancysauce.Step{Name: "build"}, prompt)
-if len(out.Batch.Events) > 0 {
-    record(out.Batch)
-}
 if err != nil {
     return err
 }
@@ -64,9 +61,15 @@ Codex runs one read-only turn with approvals disabled. Raw response completions 
 
 If you already run the CLI yourself, use `job.Codex` and return `fancysauce.Request{TurnID: turnID, ResponseID: responseID, EventUUID: verifiedUUID}`. Leave the UUID empty unless you can verify it. It never replaces the native IDs.
 
+## When another adapter owns attribution
+
+With [`DisableFactoryAttribution: true`](../README.md#run-agents-without-sdk-factory-attribution), omit `Claude.PluginDir`, `Codex.PluginID` and `Codex.ManagedHook`. The SDK skips Claude plugin staging, Codex hook checks and raw response subscriptions. It adds no factory references. The CLI can still run hooks already configured in the worker home. Use a clean home if you want no hooks. Provider credentials, worker isolation, timeouts and session validation still apply.
+
+When switching to SDK attribution, stop the other writer for **new executions**. Let it finish runs it already owns. Keep the collector enabled.
+
 ## Runtime assumptions
 
 - Use a dedicated worker home, a trusted executable search path with Bash for Go bundles or Node.js for legacy bundles, and an externally isolated workspace. The caller provisions the CLI, provider credentials and the collector. Only the coordinator needs the FancySauce API key. Put the provider key in `Worker.APIKey`.
 - The default executables are `claude` and `codex`. Pin them with `Worker.Executable`. The protocols were exercised against Claude Code 2.1.358 and Codex CLI 0.180.0 with local model responses and recording hooks. Recheck plugin support and experimental raw events when upgrading.
 - The timeout defaults to 30 seconds, subject to the caller's context. Set `Worker.Timeout` to override it. Each protocol frame is limited to 4 MiB.
-- Only `out.Batch` belongs in factory delivery. Keep `out.Text` and `out.Native` in the application. A runtime error can occur after the model receives the prompt and can return a partial batch. A successful hook does not establish collector upload or billing attribution.
+- A runtime error can occur after the model receives the prompt. A successful hook does not establish collector upload or billing attribution.
