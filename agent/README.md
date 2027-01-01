@@ -1,10 +1,14 @@
 # Agent workers
 
-The optional `agent` package wraps a single Claude Code or Codex invocation. Configure the SDK and create a [factory job](../README.md) first. The factory's installation ID must match the worker's registered collector installation. Use a separate factory when installations differ.
+The optional `agent` package wraps a single Claude Code or Codex invocation. Configure the SDK and create a [factory job](../README.md) first. With factory attribution enabled (the default), the factory's installation ID must match the worker's registered collector installation. Use a separate factory when installations differ.
 
 ```go
 import "github.com/FancysauceAI/sauce-development-kit-go/agent"
 ```
+
+## When another adapter owns attribution
+
+With [`DisableFactoryAttribution: true`](../README.md#run-agents-without-sdk-factory-attribution), omit `Claude.PluginDir` and `Codex.PluginID`. The SDK skips Claude plugin staging, Codex hook checks and raw response subscriptions. It adds no factory references. The CLI can still run hooks already configured in the worker home. Use a clean home if you want no hooks. Provider credentials, worker isolation, timeouts and session validation still apply.
 
 ## Claude Code
 

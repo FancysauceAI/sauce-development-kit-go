@@ -122,11 +122,14 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 	if err != nil {
 		return result, err
 	}
-	plugin, err := stage(a.PluginDir)
-	if err != nil {
-		return result, err
+	var plugin staged
+	if job.FactoryAttributionEnabled() {
+		plugin, err = stage(a.PluginDir)
+		if err != nil {
+			return result, err
+		}
+		defer os.RemoveAll(plugin.Path)
 	}
-	defer os.RemoveAll(plugin.Path)
 	result.Batch, err = job.Claude(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		var ids fs.Result
 		env = append(env,
@@ -167,11 +170,16 @@ type claudeFrame struct {
 }
 
 func claudeTurn(s stream, plugin staged, prompt string, out *Result, ids *fs.Result) error {
-	init := map[string]any{"subtype": "initialize", "plugins": []any{map[string]any{"type": "local", "path": plugin.Path}}}
+	collect := plugin.Path != ""
+	init := map[string]any{"subtype": "initialize"}
+	if collect {
+		init["plugins"] = []any{map[string]any{"type": "local", "path": plugin.Path}}
+	}
 	if err := s.send(map[string]any{"type": "control_request", "request_id": "startup", "request": init}); err != nil {
 		return err
 	}
 	ready := false
+	var session string
 	for {
 		var f claudeFrame
 		raw, err := s.read(&f)
@@ -180,7 +188,10 @@ func claudeTurn(s stream, plugin staged, prompt string, out *Result, ids *fs.Res
 		}
 		switch f.Type {
 		case "control_response":
-			if ready || f.Response.RequestID != "startup" || f.Response.Subtype != "success" || !f.Response.Response.Applied {
+			if ready || f.Response.RequestID != "startup" || f.Response.Subtype != "success" {
+				return errors.New("agent: invalid Claude initialization")
+			}
+			if collect && !f.Response.Response.Applied {
 				return errors.New("agent: Claude did not confirm the plugin")
 			}
 			ready = true
@@ -194,21 +205,24 @@ func claudeTurn(s stream, plugin staged, prompt string, out *Result, ids *fs.Res
 		case "control_request":
 			return errors.New("agent: unexpected Claude request")
 		case "system":
-			if f.Subtype == "hook_response" && f.Outcome != "success" {
+			if collect && f.Subtype == "hook_response" && f.Outcome != "success" {
 				return errors.New("agent: Claude hook failed")
 			}
 			if f.Subtype == "init" {
-				if !ready || f.SessionID == "" || ids.SessionID != "" || !slices.Contains(f.Plugins, plugin) {
+				if !ready || f.SessionID == "" || session != "" || (collect && !slices.Contains(f.Plugins, plugin)) {
 					return errors.New("agent: missing Claude plugin or session")
 				}
-				ids.SessionID = f.SessionID
+				session = f.SessionID
+				if collect {
+					ids.SessionID = session
+				}
 			}
 		case "assistant":
-			if ids.SessionID != "" && f.SessionID == ids.SessionID && string(f.Parent) == "null" && f.RequestID != "" {
+			if collect && session != "" && f.SessionID == session && string(f.Parent) == "null" && f.RequestID != "" {
 				ids.Requests = append(ids.Requests, fs.Request{RequestID: f.RequestID})
 			}
 		case "result":
-			if ids.SessionID == "" || f.SessionID != ids.SessionID {
+			if session == "" || f.SessionID != session {
 				return errors.New("agent: mismatched Claude result session")
 			}
 			out.Native = slices.Clone(raw)

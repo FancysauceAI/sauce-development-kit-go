@@ -83,3 +83,58 @@ func TestInitValidatesConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDisableFactoryAttribution(t *testing.T) {
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected factory delivery to %s", r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	c, err := fs.Init(fs.Config{APIKey: "fs_test", Endpoint: receiver.URL, DisableFactoryAttribution: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := c.Factory(fs.Deployment{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expired fs.Job
+	calls := 0
+	invoke := func(ctx context.Context, env []string) (fs.Result, error) {
+		calls++
+		if env != nil || ctx != t.Context() {
+			t.Fatal("worker received factory metadata or a different context")
+		}
+		return fs.Result{SessionID: "session", Requests: []fs.Request{{RequestID: "req"}}}, context.DeadlineExceeded
+	}
+	err = f.Run("", func(j fs.Job) error {
+		expired = j
+		for _, run := range []func(context.Context, fs.Step, fs.Invoke) (fs.Batch, error){j.Claude, j.Codex} {
+			b, err := run(t.Context(), fs.Step{}, invoke)
+			if err != context.DeadlineExceeded || len(b.Events)+len(b.Evidence) != 0 {
+				t.Fatalf("unexpected batch %v or error %v", b, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := expired.Claude(t.Context(), fs.Step{}, invoke); err == nil {
+		t.Fatal("accepted expired job")
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := f.Job("").Codex(cancelled, fs.Step{}, invoke); err != context.Canceled {
+		t.Fatal("ignored cancellation")
+	}
+	if err := f.Send(t.Context(), fs.Batch{Events: []fs.Event{{EventKey: "prior"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Job("").Claude(t.Context(), fs.Step{}, invoke); err == nil || calls != 2 {
+		t.Fatalf("worker calls %d, error after shutdown %v", calls, err)
+	}
+}

@@ -150,6 +150,31 @@ Factory evidence includes the launch, original session and exact provider IDs wh
 
 Call `factory.Send(ctx, batch)` explicitly to post JSON to `/v1/factory-runs`. It uses the initialized tenant key, requires a registered integration and host, and expects HTTP 204. Split payloads above 250 records or 512 KiB. A delivery failure never reruns a worker. Trace flushing does not submit factory data.
 
+### Run agents without SDK factory attribution
+
+If another adapter owns attribution, disable it on the SDK client at initialization.
+
+```go
+fancy, err := fancysauce.Init(fancysauce.Config{
+    APIKey: os.Getenv("FANCYSAUCE_API_KEY"),
+    DisableFactoryAttribution: true,
+})
+if err != nil {
+    return err
+}
+defer fancy.Shutdown(ctx)
+
+factory, err := fancy.Factory(fancysauce.Deployment{})
+if err != nil {
+    return err
+}
+out, err := builder.Run(ctx, factory.Job(""), fancysauce.Step{}, prompt)
+```
+
+The same call sites also work with populated deployment, job and step fields. The SDK ignores those fields, passes no factory environment additions to callbacks and returns an empty batch even on failure. Claude and Codex still return provider output and errors. On an open client, `factory.Send` returns nil without sending anything, including previously stored batches. Keep any queued records until you can deliver them through an enabled client.
+
+The flag leaves provider tracing, provider batch results and independently configured worker hooks alone. To enable factory attribution later, initialize a new client with the flag omitted and configure the deployment and collector.
+
 ## Development
 
 See [Contributing](CONTRIBUTING.md), [Security](SECURITY.md) and the [Apache 2.0 license](LICENSE).

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -31,22 +32,32 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 	if err != nil {
 		return result, err
 	}
-	if !pluginID.MatchString(a.PluginID) {
-		return result, errors.New("agent: expected a FancyTab Codex plugin ID")
+	var plugin string
+	if job.FactoryAttributionEnabled() {
+		if !pluginID.MatchString(a.PluginID) {
+			return result, errors.New("agent: expected a FancyTab Codex plugin ID")
+		}
+		plugin = a.PluginID
 	}
 	if w.BaseURL == "" {
 		w.BaseURL = "https://api.openai.com/v1"
 	}
 	result.Batch, err = job.Codex(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
+		home := filepath.Join(w.Home, ".codex")
+		if plugin == "" {
+			if err := os.MkdirAll(home, 0700); err != nil {
+				return fs.Result{}, err
+			}
+		}
 		var ids fs.Result
-		env = append(env, "CODEX_HOME="+filepath.Join(w.Home, ".codex"), "FACTORY_MODEL_KEY="+w.APIKey)
+		env = append(env, "CODEX_HOME="+home, "FACTORY_MODEL_KEY="+w.APIKey)
 		provider := `{name="Factory",base_url=` + strconv.Quote(w.BaseURL) + `,env_key="FACTORY_MODEL_KEY",wire_api="responses"}`
 		args := []string{
 			"app-server", "-c", `model_provider="factory"`, "-c", "model_providers.factory=" + provider,
 			"-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
 		}
 		err := w.execute(ctx, "codex", args, env, func(s stream) error {
-			return (&server{stream: s}).turn(w, a.PluginID, prompt, !a.DisableRawEvents, &result, &ids)
+			return (&server{stream: s}).turn(w, plugin, prompt, !a.DisableRawEvents, &result, &ids)
 		})
 		return ids, err
 	})
@@ -153,13 +164,18 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 	if err = s.send(map[string]any{"method": "initialized", "params": struct{}{}}); err != nil {
 		return err
 	}
-	list, err := s.request("hooks/list", map[string]any{"cwds": []string{w.Dir}})
-	if err != nil {
-		return err
-	}
-	reviewed, err := list.required(plugin)
-	if err != nil {
-		return err
+	var reviewed, hooks map[string]hook
+	if plugin != "" {
+		list, err := s.request("hooks/list", map[string]any{"cwds": []string{w.Dir}})
+		if err != nil {
+			return err
+		}
+		reviewed, err = list.required(plugin)
+		if err != nil {
+			return err
+		}
+	} else {
+		rawEvents = false
 	}
 	start, err := s.request("thread/start", map[string]any{
 		"cwd": w.Dir, "model": w.Model, "modelProvider": "factory",
@@ -173,18 +189,20 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 	if thread == "" || start.ModelProvider != "factory" {
 		return errors.New("agent: unexpected Codex thread or model provider")
 	}
-	ids.SessionID = thread
-	list, err = s.request("hooks/list", map[string]string{"threadId": thread})
-	if err != nil {
-		return err
-	}
-	hooks, err := list.required(plugin)
-	if err != nil {
-		return err
-	}
-	for event, h := range hooks {
-		if reviewed[event].SourcePath != h.SourcePath {
-			return errors.New("agent: Codex plugin changed during startup")
+	if plugin != "" {
+		ids.SessionID = thread
+		list, err := s.request("hooks/list", map[string]string{"threadId": thread})
+		if err != nil {
+			return err
+		}
+		hooks, err = list.required(plugin)
+		if err != nil {
+			return err
+		}
+		for event, h := range hooks {
+			if reviewed[event].SourcePath != h.SourcePath {
+				return errors.New("agent: Codex plugin changed during startup")
+			}
 		}
 	}
 	input := []any{map[string]any{"type": "text", "text": prompt, "text_elements": []any{}}}
@@ -239,7 +257,7 @@ func (s *server) turn(w Worker, plugin, prompt string, rawEvents bool, out *Resu
 			if final.ID != turn {
 				continue
 			}
-			if len(completed) != 2 {
+			if len(completed) != len(hooks) {
 				return errors.New("agent: missing Codex collector hook completion")
 			}
 			ids.Requests = requests

@@ -33,6 +33,9 @@ type Config struct {
 	APIKey                  string `json:"-"`
 	Name, Version, Endpoint string
 	Attribution             Attribution
+	// DisableFactoryAttribution skips SDK collector setup, factory evidence and delivery.
+	// Provider tracing and batch result recording are independent.
+	DisableFactoryAttribution bool
 	// Content defaults to ContentFull. ContentNone disables prompt and response capture.
 	Content ContentMode
 	// Redact receives serialized content and its attribute name. Errors drop the value.
@@ -46,6 +49,8 @@ type Config struct {
 }
 
 type Client struct {
+	disableFactoryAttribution bool
+
 	name        string
 	defaults    Attribution
 	content     ContentMode
@@ -91,7 +96,8 @@ func Init(cfg Config) (*Client, error) {
 		return nil, errors.New("fancysauce: invalid content mode")
 	}
 	c := &Client{
-		name: cfg.Name, content: cfg.Content, redact: cfg.Redact,
+		disableFactoryAttribution: cfg.DisableFactoryAttribution,
+		name:                      cfg.Name, content: cfg.Content, redact: cfg.Redact,
 		debug: cfg.Debug, diagnostic: cfg.Warn, warnings: make(map[string]bool),
 	}
 	if !strings.HasPrefix(cfg.APIKey, "fs_") {
@@ -149,10 +155,14 @@ func sender(base, key string) func(context.Context, string, []byte, bool) error 
 	}
 }
 
-// Send posts one factory batch. The application owns any retry policy.
+// Send posts one factory batch. It is a no-op when factory attribution is disabled.
+// The application owns any retry policy.
 func (f *Factory) Send(ctx context.Context, batch Batch) error {
 	if f == nil || f.client == nil || f.client.closed.Load() {
 		return errClosed
+	}
+	if f.client.disableFactoryAttribution {
+		return nil
 	}
 	payload, err := json.Marshal(batch)
 	if err != nil {

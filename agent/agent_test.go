@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -187,5 +188,59 @@ func TestWorkerIsolationAndCancellation(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestRunWithoutFactoryAttribution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture requires a POSIX shell")
+	}
+	c, err := fs.Init(fs.Config{APIKey: "fs_test", DisableFactoryAttribution: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Shutdown(t.Context())
+	f, err := c.Factory(fs.Deployment{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := Worker{Home: t.TempDir(), Dir: t.TempDir(), Model: "test", APIKey: "provider", Executable: filepath.Join(t.TempDir(), "worker")}
+	const worker = `#!/bin/sh
+set -eu
+if env | grep -Eq '^(FANCYSAUCE_FACTORY_|SOUS_RUN_ID=|SOUS_LAUNCH_ID=)'; then exit 1; fi
+read_frame() {
+  IFS= read -r line
+  case "$line" in *plugins*|*hooks/list*|*'"experimentalRawEvents":true'*) exit 1;; esac
+  case "$line" in *"$1"*) ;; *) exit 1;; esac
+}
+if [ "$1" = app-server ]; then
+  test -d "$CODEX_HOME"
+  read_frame initialize
+  echo '{"id":1,"result":{}}'
+  read_frame initialized
+  read_frame thread/start
+  echo '{"id":2,"result":{"thread":{"id":"thread"},"modelProvider":"factory"}}'
+  read_frame hello
+  echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+  echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[{"type":"agentMessage","text":"answer"}]}}}'
+else
+  read_frame initialize
+  echo '{"type":"control_response","response":{"request_id":"startup","subtype":"success","response":{}}}'
+  read_frame hello
+  echo '{"type":"system","subtype":"init","session_id":"session"}'
+  echo '{"type":"result","subtype":"success","session_id":"session","result":"answer"}'
+fi
+`
+	if err := os.WriteFile(w.Executable, []byte(worker), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range []func(context.Context, fs.Job, fs.Step, string) (Result, error){
+		Claude{Worker: w, PluginDir: "unused"}.Run,
+		Codex{Worker: w, PluginID: "unused"}.Run,
+	} {
+		out, err := run(t.Context(), f.Job(""), fs.Step{}, "hello")
+		if err != nil || out.Text != "answer" || !json.Valid(out.Native) || len(out.Batch.Events)+len(out.Batch.Evidence) != 0 {
+			t.Fatalf("unexpected result %+v or error %v", out, err)
+		}
 	}
 }

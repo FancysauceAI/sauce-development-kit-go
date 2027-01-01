@@ -52,7 +52,8 @@ type Result struct {
 }
 
 // Invoke runs the client's worker with the supplied environment additions.
-// Return any observed identities even if the provider reports an error.
+// When factory attribution is disabled, the additions are nil and identities
+// are ignored. Otherwise return observed identities even on provider errors.
 type Invoke func(context.Context, []string) (Result, error)
 
 func (client *Client) Factory(c Deployment) (*Factory, error) {
@@ -61,6 +62,9 @@ func (client *Client) Factory(c Deployment) (*Factory, error) {
 	}
 	if client.closed.Load() {
 		return nil, errClosed
+	}
+	if client.disableFactoryAttribution {
+		return &Factory{client: client}, nil
 	}
 	if c.IntegrationID == "" {
 		c.IntegrationID = client.name
@@ -84,13 +88,18 @@ func (f *Factory) Run(id string, work func(Job) error) error {
 	if f == nil || f.client == nil || f.client.closed.Load() {
 		return errClosed
 	}
-	if work == nil || !refID.MatchString(id) {
+	if work == nil || (!f.client.disableFactoryAttribution && !refID.MatchString(id)) {
 		return errors.New("fancysauce: invalid job or callback")
 	}
 	job := f.Job(id)
 	job.expired = new(atomic.Bool)
 	defer job.expired.Store(true)
 	return work(job)
+}
+
+// FactoryAttributionEnabled tells worker adapters whether to prepare a collector.
+func (j Job) FactoryAttributionEnabled() bool {
+	return j.factory != nil && j.factory.client != nil && !j.factory.client.disableFactoryAttribution
 }
 
 // Claude invokes the worker once. A worker error can accompany a nonempty batch.
@@ -112,6 +121,10 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	}
 	if invoke == nil {
 		return Batch{}, errors.New("fancysauce: missing worker")
+	}
+	if !j.FactoryAttributionEnabled() {
+		_, err := invoke(ctx, nil)
+		return Batch{}, err
 	}
 	if step.Visit == 0 {
 		step.Visit = 1
