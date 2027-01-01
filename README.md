@@ -164,10 +164,12 @@ defer func() {
 }()
 ```
 
-The sender joins small batches and limits each request to 250 records and 512 KiB. It retries network errors, HTTP 429 and 5xx with backoff and honors `Retry-After`. A canceled flush leaves the sender running. HTTP 401 or 403 pauses delivery until you initialize a new client. On HTTP 413 the sender splits the request. On 400 or 409 it drops only invalid or conflicting records and sends the rest.
+The sender joins small batches and limits each request to 250 records and 512 KiB. It retries network errors, HTTP 429 and 5xx with exponential backoff. A `Retry-After` value in seconds can extend the delay. A canceled flush leaves the sender running. On HTTP 413 the sender splits the request. On 400 or 409 it drops invalid or conflicting records and sends the rest.
 
-- By default, up to 512 batches wait in memory. When full, the queue drops the oldest waiting batch.
-- Set `Config.FactoryOutbox` to a dedicated private directory for restart recovery. The SDK writes each batch and endpoint before returning from the step, with directory mode `0700` and file mode `0600`. It stores no API key. The next `Init` with that directory replays pending records only to the original endpoint using the current key. Use a separate directory per tenant. A failed write falls back to memory.
+HTTP 401 or 403 pauses **all factory delivery on that client** until you initialize a new client. A 403 for one unregistered host also blocks other hosts on the same client. Use a separate client per registered host, with a separate outbox for each, to isolate delivery failures.
+
+- Up to 512 batches can wait without a copy on disk, including batches whose outbox write failed. When full, the queue drops the oldest of those batches.
+- Set `Config.FactoryOutbox` to a dedicated private directory for restart recovery. The SDK writes each batch and endpoint before returning from the step, with directory mode `0700` and file mode `0600` on Unix. On Windows, restrict access through the directory ACL. The SDK stores no API key. The next `Init` with that directory replays pending records only to the original endpoint using the current key. Use a separate directory per tenant. A failed write falls back to memory.
 - `Config.Warn` receives diagnostics. Recovered retries allow a successful flush. Dropped records, outbox errors and paused delivery remain visible in errors from `ForceFlush` and `Shutdown`. Only persisted data survives exit.
 
 For manual imports, `factory.Send(ctx, batch)` still makes one request. Keep manual batches within the same limits. The receiver accepts an identical record again with HTTP 204, so resending an unchanged batch is safe.
