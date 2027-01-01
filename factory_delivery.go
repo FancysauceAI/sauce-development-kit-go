@@ -91,7 +91,7 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 		}
 		payload, err := json.Marshal(b)
 		if err != nil {
-			q.client.warn("could not encode factory records")
+			q.warn("could not encode factory records")
 			return err
 		}
 		status := http.StatusRequestEntityTooLarge
@@ -109,7 +109,7 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 			return nil
 		case http.StatusConflict:
 			if !dropConflicts(records, conflicts) {
-				q.client.warn("factory conflict did not identify a submitted record, delivery paused")
+				q.warn("factory conflict did not identify a submitted record, delivery paused")
 				return rejected
 			}
 			q.fail(fmt.Errorf("%w: dropped conflicting factory records", rejected))
@@ -125,7 +125,7 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 			}
 			return q.submit(ctx, records[mid:])
 		default:
-			q.client.warn(rejected.Error() + ": factory delivery paused until next Init")
+			q.warn(rejected.Error() + ": factory delivery paused until next Init")
 			return rejected
 		}
 	}
@@ -206,7 +206,7 @@ func (q *factoryQueue) request(ctx context.Context, payload []byte) (int, []conf
 		q.mu.Lock()
 		q.retry = err
 		q.mu.Unlock()
-		q.client.warn(warning)
+		q.warn(warning)
 		select {
 		case <-ctx.Done():
 			return 0, nil, ctx.Err()

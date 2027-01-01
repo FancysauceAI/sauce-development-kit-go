@@ -29,6 +29,8 @@ type factoryQueue struct {
 	changed                chan struct{}
 	cancel                 context.CancelFunc
 	failure, paused, retry error
+	stopped                bool
+	warningCalls           int
 }
 
 func (q *factoryQueue) init(c *Client, send requestFunc, endpoint, dir string) {
@@ -75,7 +77,7 @@ func (q *factoryQueue) enqueue(b Batch) {
 	err := q.failure
 	q.mu.Unlock()
 	if full {
-		q.client.warn(err.Error())
+		q.warn(err.Error())
 	}
 }
 
@@ -92,7 +94,22 @@ func (q *factoryQueue) fail(err error) {
 	q.mu.Lock()
 	q.failure = err
 	q.mu.Unlock()
-	q.client.warn(err.Error())
+	q.warn(err.Error())
+}
+
+// Admit callbacks under the same lock as stop, but run user code unlocked.
+func (q *factoryQueue) warn(msg string) {
+	q.mu.Lock()
+	if q.stopped {
+		q.mu.Unlock()
+		return
+	}
+	q.warningCalls++
+	q.mu.Unlock()
+	q.client.warn(msg)
+	q.mu.Lock()
+	q.warningCalls--
+	q.mu.Unlock()
 }
 
 func (q *factoryQueue) start() {
@@ -141,14 +158,10 @@ func (q *factoryQueue) run(ctx context.Context) {
 	if q.paused == nil {
 		q.paused = ctx.Err()
 	}
-	interrupted := ctx.Err() != nil
 	q.cancel()
 	q.cancel = nil
 	close(q.changed)
 	q.mu.Unlock()
-	if interrupted {
-		q.client.warn("shutdown interrupted factory delivery")
-	}
 }
 
 // A flush marks a FIFO boundary so later arrivals cannot extend its wait.
@@ -183,11 +196,15 @@ func (q *factoryQueue) wait(ctx context.Context, target uint64) error {
 func (q *factoryQueue) stop(ctx context.Context) error {
 	err := q.wait(ctx, q.boundary())
 	q.mu.Lock()
-	// On timeout the sender may be inside the application's Warn callback.
-	// Cancel its request or timer without waiting for the callback to return.
+	q.stopped = true
+	// Never reenter a warning callback that may itself be waiting on Shutdown.
+	notify := q.cancel != nil && q.warningCalls == 0
 	if q.cancel != nil {
 		q.cancel()
 	}
 	q.mu.Unlock()
+	if notify {
+		q.client.warn("shutdown interrupted factory delivery")
+	}
 	return err
 }

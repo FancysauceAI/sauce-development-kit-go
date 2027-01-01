@@ -112,3 +112,20 @@ func TestFactoryReentrantShutdown(t *testing.T) {
 		t.Fatal("lost authorization error")
 	}
 }
+
+func TestFactoryRepeatedShutdown(t *testing.T) {
+	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) { w.WriteHeader(403) })
+	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint})
+	runStep(t, f, "job")
+	first := c.Shutdown(t.Context())
+	if first == nil {
+		t.Fatal("expected authorization error")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for range 64 {
+		if err := c.Shutdown(ctx); err != first {
+			t.Fatalf("completed shutdown returned %v, want %v", err, first)
+		}
+	}
+}

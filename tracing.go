@@ -246,6 +246,11 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	} else {
 		select {
 		case <-c.shutdown:
+			return c.shutdownErr
+		default:
+		}
+		select {
+		case <-c.shutdown:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
