@@ -27,7 +27,6 @@ type factoryQueue struct {
 	last                   uint64
 	changed                chan struct{}
 	cancel                 context.CancelFunc
-	done                   chan struct{}
 	failure, paused, retry error
 }
 
@@ -93,7 +92,7 @@ func (q *factoryQueue) fail(err error) {
 
 func (q *factoryQueue) start() {
 	ctx, cancel := context.WithCancel(context.Background())
-	q.cancel, q.done, q.changed = cancel, make(chan struct{}), make(chan struct{})
+	q.cancel, q.changed = cancel, make(chan struct{})
 	go q.run(ctx)
 }
 
@@ -104,7 +103,6 @@ func (q *factoryQueue) run(ctx context.Context) {
 	case <-ctx.Done():
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	for len(q.pending) > 0 && ctx.Err() == nil {
 		count := 0
 		for len(q.pending) > 0 {
@@ -135,10 +133,14 @@ func (q *factoryQueue) run(ctx context.Context) {
 	if q.paused == nil {
 		q.paused = ctx.Err()
 	}
+	interrupted := ctx.Err() != nil
 	q.cancel()
 	q.cancel = nil
-	close(q.done)
 	close(q.changed)
+	q.mu.Unlock()
+	if interrupted {
+		q.client.warn("shutdown interrupted factory delivery")
+	}
 }
 
 // A flush marks a FIFO boundary so later arrivals cannot extend its wait.
@@ -173,17 +175,11 @@ func (q *factoryQueue) wait(ctx context.Context, target uint64) error {
 func (q *factoryQueue) stop(ctx context.Context) error {
 	err := q.wait(ctx, q.boundary())
 	q.mu.Lock()
-	stopping := q.cancel != nil
-	if stopping {
+	// On timeout the sender may be inside the application's Warn callback.
+	// Cancel its request or timer without waiting for the callback to return.
+	if q.cancel != nil {
 		q.cancel()
 	}
-	done := q.done
 	q.mu.Unlock()
-	if done != nil {
-		<-done
-	}
-	if stopping {
-		q.client.warn("shutdown interrupted factory delivery")
-	}
 	return err
 }

@@ -235,14 +235,20 @@ func (c *Client) ForceFlush(ctx context.Context) error {
 
 // Shutdown drains this client's queues and detaches it from the tracer provider.
 func (c *Client) Shutdown(ctx context.Context) error {
-	c.shutdown.Do(func() {
-		c.closed.Store(true)
+	if c.closed.CompareAndSwap(false, true) {
 		err := c.processor.Shutdown(ctx)
 		c.provider.UnregisterSpanProcessor(c.processor)
 		c.batchMu.Lock()
 		batchErr := c.flushBatch(ctx)
 		c.batchMu.Unlock()
 		c.shutdownErr = errors.Join(err, batchErr, c.factory.stop(ctx))
-	})
+		close(c.shutdown)
+	} else {
+		select {
+		case <-c.shutdown:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	return c.shutdownErr
 }

@@ -71,7 +71,7 @@ type Client struct {
 	pending     []wireSpan
 	batchErr    error
 	closed      atomic.Bool
-	shutdown    sync.Once
+	shutdown    chan struct{}
 	shutdownErr error
 }
 
@@ -100,6 +100,7 @@ func Init(cfg Config) (*Client, error) {
 	}
 	c := &Client{
 		disableFactoryAttribution: cfg.DisableFactoryAttribution,
+		shutdown:                  make(chan struct{}),
 		name:                      cfg.Name, content: cfg.Content, redact: cfg.Redact,
 		debug: cfg.Debug, diagnostic: cfg.Warn, warnings: make(map[string]bool),
 	}
