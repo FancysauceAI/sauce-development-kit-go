@@ -1,0 +1,185 @@
+package fancysauce
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+	"time"
+)
+
+const (
+	maxFactoryRecords = 250
+	maxFactoryBytes   = 512 << 10
+)
+
+// Each record points into a queued run. Clear it when accepted or rejected
+// permanently so a partial delivery can be checkpointed on shutdown.
+type factoryRecord struct {
+	event    *Event
+	evidence *Evidence
+}
+
+type conflict struct {
+	IntegrationID, Host, JobID, EventKey, RecordType string
+}
+
+func (r factoryRecord) identity() conflict {
+	if e := r.event; e != nil {
+		return conflict{e.IntegrationID, e.Host, e.Observation.JobID, e.EventKey, "event"}
+	}
+	e := r.evidence
+	return conflict{e.IntegrationID, e.Host, e.JobID, e.EventKey, "evidence"}
+}
+
+func factoryPayload(records []factoryRecord) Batch {
+	b := Batch{Events: []Event{}, Evidence: []Evidence{}}
+	for _, r := range records {
+		if r.event != nil {
+			b.Events = append(b.Events, *r.event)
+		} else if r.evidence != nil {
+			b.Evidence = append(b.Evidence, *r.evidence)
+		}
+	}
+	return b
+}
+
+func (q *factoryQueue) deliver(ctx context.Context, group []*queuedRun) error {
+	var records []factoryRecord
+	for _, r := range group {
+		for i := range r.Events {
+			records = append(records, factoryRecord{event: &r.Events[i]})
+		}
+		for i := range r.Evidence {
+			records = append(records, factoryRecord{evidence: &r.Evidence[i]})
+		}
+	}
+	var err error
+	for i := 0; i < len(records); i += maxFactoryRecords {
+		if err = q.submit(ctx, records[i:min(i+maxFactoryRecords, len(records))]); err != nil {
+			break
+		}
+	}
+	for _, r := range group {
+		n := len(r.Events) + len(r.Evidence)
+		if err != nil {
+			r.Batch = factoryPayload(records[:n])
+		} else {
+			r.Batch = Batch{}
+		}
+		records = records[n:]
+		if r.file != "" {
+			q.checkpoint(r, n)
+		}
+	}
+	return err
+}
+
+func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		b := factoryPayload(records)
+		count := len(b.Events) + len(b.Evidence)
+		if count == 0 {
+			return nil
+		}
+		payload, err := json.Marshal(b)
+		if err != nil {
+			q.client.warn("could not encode factory records")
+			return err
+		}
+		status := http.StatusRequestEntityTooLarge
+		var conflicts []conflict
+		if len(payload) <= maxFactoryBytes {
+			res, err := q.request(ctx, payload)
+			if err != nil {
+				return err
+			}
+			status = res.StatusCode
+			if status == http.StatusConflict {
+				var body struct{ Conflicts []conflict }
+				if json.NewDecoder(io.LimitReader(res.Body, maxFactoryBytes)).Decode(&body) == nil {
+					conflicts = body.Conflicts
+				}
+			}
+			closeResponse(res)
+		}
+		rejected := &HTTPError{status}
+		switch status {
+		case http.StatusNoContent:
+			clear(records)
+			return nil
+		case http.StatusConflict:
+			dropped := 0
+			for i, r := range records {
+				if r == (factoryRecord{}) {
+					continue
+				}
+				if slices.Contains(conflicts, r.identity()) {
+					records[i] = factoryRecord{}
+					dropped++
+				}
+			}
+			if dropped == 0 {
+				q.client.warn("factory conflict did not identify a submitted record, delivery paused")
+				return rejected
+			}
+			q.fail(fmt.Errorf("%w: dropped conflicting factory records", rejected))
+		case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+			if count == 1 {
+				q.fail(fmt.Errorf("%w: dropped invalid or oversized factory record", rejected))
+				clear(records)
+				return nil
+			}
+			mid := len(records) / 2
+			if err := q.submit(ctx, records[:mid]); err != nil {
+				return err
+			}
+			return q.submit(ctx, records[mid:])
+		default:
+			q.client.warn(rejected.Error() + ": factory delivery paused until next Init")
+			return rejected
+		}
+	}
+}
+
+func (q *factoryQueue) request(ctx context.Context, payload []byte) (*http.Response, error) {
+	backoff := time.Second
+	for {
+		res, err := q.send(ctx, "/v1/factory-runs", payload, false)
+		delay := backoff
+		warning := "factory network error, retrying delivery"
+		if err == nil {
+			if res.StatusCode != http.StatusTooManyRequests && res.StatusCode/100 != 5 {
+				q.mu.Lock()
+				q.retry = nil
+				q.mu.Unlock()
+				return res, nil
+			}
+			err = &HTTPError{res.StatusCode}
+			warning = err.Error() + ": retrying factory delivery"
+			if seconds, parseErr := strconv.ParseUint(res.Header.Get("Retry-After"), 10, 32); parseErr == nil {
+				delay = time.Duration(seconds) * time.Second
+			}
+			closeResponse(res)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		q.mu.Lock()
+		q.retry = err
+		q.mu.Unlock()
+		q.client.warn(warning)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		backoff = min(backoff*2, time.Minute)
+	}
+}

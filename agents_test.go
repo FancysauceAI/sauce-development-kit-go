@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
@@ -16,10 +18,15 @@ import (
 
 func client(t *testing.T, host string) *fs.Factory {
 	t.Helper()
-	sdk, err := fs.Init(fs.Config{APIKey: "fs_test_offline", Name: "scheduler"})
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(receiver.Close)
+	sdk, err := fs.Init(fs.Config{APIKey: "fs_test_offline", Name: "scheduler", Endpoint: receiver.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = sdk.Shutdown(context.Background()) })
 	c, err := sdk.Factory(fs.Deployment{TenantID: "tenant-a", Host: host, Namespace: "pool-1", InstallID: "install-1"})
 	if err != nil {
 		t.Fatal(err)

@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +18,7 @@ import (
 func TestInitAndFactoryDelivery(t *testing.T) {
 	const apiKey = "fs_test_offline"
 	var calls atomic.Int32
+	var original string
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
 		if r.Method != "POST" || r.URL.Path != "/ingest/v1/factory-runs" || r.Header.Get("Authorization") != "Bearer "+apiKey || r.Header.Get("Content-Type") != "application/json" {
@@ -27,6 +30,11 @@ func TestInitAndFactoryDelivery(t *testing.T) {
 			t.Error("unexpected batch")
 		}
 		if n == 1 {
+			original = string(raw)
+		} else if string(raw) != original {
+			t.Error("manual send changed the original batch")
+		}
+		if n <= 2 {
 			w.WriteHeader(http.StatusNoContent)
 		} else {
 			w.WriteHeader(http.StatusForbidden)
@@ -50,8 +58,11 @@ func TestInitAndFactoryDelivery(t *testing.T) {
 		}
 		return fs.Result{SessionID: "session-a", Requests: []fs.Request{{RequestID: "req-a"}}}, nil
 	})
-	if err != nil || calls.Load() != 0 {
-		t.Fatalf("unexpected upload or worker error: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sdk.ForceFlush(t.Context()); err != nil || calls.Load() != 1 {
+		t.Fatalf("automatic delivery: calls %d, error %v", calls.Load(), err)
 	}
 	if err := factory.Send(t.Context(), batch); err != nil {
 		t.Fatal(err)
@@ -59,7 +70,10 @@ func TestInitAndFactoryDelivery(t *testing.T) {
 	if err := factory.Send(t.Context(), batch); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("expected rejected batch: %v", err)
 	}
-	if calls.Load() != 2 || workers != 1 {
+	if err := sdk.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 || workers != 1 {
 		t.Fatal("unexpected retry")
 	}
 }
@@ -90,7 +104,8 @@ func TestDisableFactoryAttribution(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer receiver.Close()
-	c, err := fs.Init(fs.Config{APIKey: "fs_test", Endpoint: receiver.URL, DisableFactoryAttribution: true})
+	dir := filepath.Join(t.TempDir(), "outbox")
+	c, err := fs.Init(fs.Config{APIKey: "fs_test", Endpoint: receiver.URL, DisableFactoryAttribution: true, FactoryOutbox: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +148,9 @@ func TestDisableFactoryAttribution(t *testing.T) {
 	}
 	if err := c.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatal("disabled client created an outbox")
 	}
 	if _, err := f.Job("").Claude(t.Context(), fs.Step{}, invoke); err == nil || calls != 2 {
 		t.Fatalf("worker calls %d, error after shutdown %v", calls, err)

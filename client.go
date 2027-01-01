@@ -36,6 +36,8 @@ type Config struct {
 	// DisableFactoryAttribution skips SDK collector setup, factory evidence and delivery.
 	// Provider tracing and batch result recording are independent.
 	DisableFactoryAttribution bool
+	// FactoryOutbox optionally persists pending factory batches in a private directory.
+	FactoryOutbox string
 	// Content defaults to ContentFull. ContentNone disables prompt and response capture.
 	Content ContentMode
 	// Redact receives serialized content and its attribute name. Errors drop the value.
@@ -50,6 +52,7 @@ type Config struct {
 
 type Client struct {
 	disableFactoryAttribution bool
+	factory                   factoryQueue
 
 	name        string
 	defaults    Attribution
@@ -104,8 +107,12 @@ func Init(cfg Config) (*Client, error) {
 		c.warn("expected a FancySauce key beginning with fs_")
 	}
 	c.defaults = c.normalizeAttribution(cfg.Attribution)
-	c.post = sender(base, cfg.APIKey)
+	send := sender(base, cfg.APIKey)
+	c.post = send.post
 	c.initTracing(cfg)
+	if !cfg.DisableFactoryAttribution {
+		c.factory.init(c, send, base, cfg.FactoryOutbox)
+	}
 	return c, nil
 }
 
@@ -130,33 +137,43 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("fancysauce: delivery failed (HTTP %d)", e.StatusCode)
 }
 
-func sender(base, key string) func(context.Context, string, []byte, bool) error {
+type requestFunc func(context.Context, string, []byte, bool) (*http.Response, error)
+
+func sender(base, key string) requestFunc {
 	transport := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return func(ctx context.Context, path string, payload []byte, compressed bool) error {
+	return func(ctx context.Context, path string, payload []byte, compressed bool) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(payload))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+key)
 		if compressed {
 			req.Header.Set("Content-Encoding", "gzip")
 		}
-		res, err := transport.Do(req)
-		if err != nil {
-			return err
-		}
-		defer res.Body.Close()
-		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
-		if res.StatusCode != http.StatusNoContent && !(compressed && res.StatusCode >= 200 && res.StatusCode < 300) {
-			return &HTTPError{res.StatusCode}
-		}
-		return nil
+		return transport.Do(req)
 	}
 }
 
-// Send posts one factory batch. It is a no-op when factory attribution is disabled.
-// The application owns any retry policy.
+func closeResponse(res *http.Response) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
+	res.Body.Close()
+}
+
+func (send requestFunc) post(ctx context.Context, path string, payload []byte, compressed bool) error {
+	res, err := send(ctx, path, payload, compressed)
+	if err != nil {
+		return err
+	}
+	closeResponse(res)
+	if res.StatusCode != http.StatusNoContent && !(compressed && res.StatusCode >= 200 && res.StatusCode < 300) {
+		return &HTTPError{res.StatusCode}
+	}
+	return nil
+}
+
+// Send posts a batch once, independently of automatic delivery.
+// It is a no-op when factory attribution is disabled.
 func (f *Factory) Send(ctx context.Context, batch Batch) error {
 	if f == nil || f.client == nil || f.client.closed.Load() {
 		return errClosed

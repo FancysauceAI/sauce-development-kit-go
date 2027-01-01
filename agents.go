@@ -185,5 +185,7 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		Scope: scope, Version: 2, Observation: obs,
 		EventKey: key("finish", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID),
 	}
-	return Batch{Events: []Event{event}, Evidence: evidence(launch, result)}, err
+	batch := Batch{Events: []Event{event}, Evidence: evidence(launch, result)}
+	j.factory.client.factory.enqueue(batch)
+	return batch, err
 }

@@ -4,41 +4,61 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"time"
 
 	fancysauce "github.com/FancysauceAI/sauce-development-kit-go"
 )
 
 func main() {
-	client, err := fancysauce.Init(fancysauce.Config{APIKey: "fs_test_offline", Name: "scheduler"})
+	// Print the automatically delivered requests without contacting a live receiver.
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch fancysauce.Batch
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		out := json.NewEncoder(os.Stdout)
+		out.SetIndent("", "  ")
+		if err := out.Encode(batch); err != nil {
+			log.Print(err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+
+	client, err := fancysauce.Init(fancysauce.Config{
+		APIKey: "fs_test_offline", Name: "scheduler", Endpoint: receiver.URL,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := client.Shutdown(ctx); err != nil {
+			log.Print(err)
+		}
+	}()
+
 	factory, err := client.Factory(fancysauce.Deployment{
 		TenantID: "tenant-a", Host: "pool-1",
 		Namespace: "pool-1", InstallID: "install-1",
 	})
 	if err != nil {
-		log.Fatal(err)
+		log.Print(err)
+		return
 	}
 	job := factory.Job("job-42")
 	ctx := context.Background()
-	build, err := job.Claude(ctx, fancysauce.Step{Name: "build", Attempt: 2}, buildWorker)
-	if err != nil {
-		log.Fatal(err)
+	if _, err := job.Claude(ctx, fancysauce.Step{Name: "build", Attempt: 2}, buildWorker); err != nil {
+		log.Print(err)
+		return
 	}
-	review, err := job.Codex(ctx, fancysauce.Step{Name: "review", ParentStepID: "build/1"}, reviewWorker)
-	if err != nil {
-		log.Fatal(err)
-	}
-	batch := fancysauce.Batch{
-		Events:   append(build.Events, review.Events...),
-		Evidence: append(build.Evidence, review.Evidence...),
-	}
-	out := json.NewEncoder(os.Stdout)
-	out.SetIndent("", "  ")
-	if err := out.Encode(batch); err != nil {
-		log.Fatal(err)
+	if _, err := job.Codex(ctx, fancysauce.Step{Name: "review", ParentStepID: "build/1"}, reviewWorker); err != nil {
+		log.Print(err)
 	}
 }
 

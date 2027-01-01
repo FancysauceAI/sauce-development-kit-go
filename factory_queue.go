@@ -1,0 +1,189 @@
+package fancysauce
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+)
+
+const factoryQueueLimit = 512
+
+type queuedRun struct {
+	Batch
+	file     string
+	seq      uint64
+	boundary bool
+}
+
+type factoryQueue struct {
+	client        *Client
+	send          requestFunc
+	endpoint, dir string
+
+	mu                     sync.Mutex
+	pending, active        []*queuedRun
+	last                   uint64
+	changed                chan struct{}
+	cancel                 context.CancelFunc
+	done                   chan struct{}
+	failure, paused, retry error
+}
+
+func (q *factoryQueue) init(c *Client, send requestFunc, endpoint, dir string) {
+	q.client, q.send, q.endpoint, q.dir = c, send, endpoint, dir
+	if dir != "" {
+		q.restore()
+		if len(q.pending) > 0 {
+			q.start()
+		}
+	}
+}
+
+// The caller owns the returned batch, including its nested links.
+func (q *factoryQueue) enqueue(b Batch) {
+	b.Events = slices.Clone(b.Events)
+	for i := range b.Events {
+		b.Events[i].Observation.Links = slices.Clone(b.Events[i].Observation.Links)
+	}
+	b.Evidence = slices.Clone(b.Evidence)
+	run := &queuedRun{Batch: b}
+	if q.dir != "" {
+		if err := q.save(run); err != nil {
+			q.fail(err)
+		}
+	}
+
+	q.mu.Lock()
+	if q.client.closed.Load() {
+		q.mu.Unlock()
+		q.fail(errors.New("fancysauce: factory run finished after shutdown began"))
+		return
+	}
+	full := q.dir == "" && len(q.pending) == factoryQueueLimit
+	if full {
+		q.pending[0] = nil
+		q.pending = q.pending[1:]
+		q.failure = errors.New("fancysauce: factory queue full, dropped oldest waiting batch")
+	}
+	q.append(run)
+	if q.cancel == nil && q.paused == nil {
+		q.start()
+	}
+	err := q.failure
+	q.mu.Unlock()
+	if full {
+		q.client.warn(err.Error())
+	}
+}
+
+func (q *factoryQueue) append(run *queuedRun) {
+	q.last++
+	run.seq = q.last
+	q.pending = append(q.pending, run)
+}
+
+func (q *factoryQueue) fail(err error) {
+	q.mu.Lock()
+	q.failure = err
+	q.mu.Unlock()
+	q.client.warn(err.Error())
+}
+
+func (q *factoryQueue) start() {
+	ctx, cancel := context.WithCancel(context.Background())
+	q.cancel, q.done, q.changed = cancel, make(chan struct{}), make(chan struct{})
+	go q.run(ctx)
+}
+
+func (q *factoryQueue) run(ctx context.Context) {
+	// Give steps finishing together a short window to share a request.
+	select {
+	case <-time.After(5 * time.Millisecond):
+	case <-ctx.Done():
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.pending) > 0 && ctx.Err() == nil {
+		count := 0
+		for len(q.pending) > 0 {
+			r := q.pending[0]
+			n := len(r.Events) + len(r.Evidence)
+			if count > 0 && count+n > maxFactoryRecords {
+				break
+			}
+			count += n
+			q.active = append(q.active, r)
+			q.pending[0] = nil
+			q.pending = q.pending[1:]
+			if r.boundary {
+				break
+			}
+		}
+		q.mu.Unlock()
+		err := q.deliver(ctx, q.active)
+		q.mu.Lock()
+		if err != nil {
+			q.paused = err
+			break
+		}
+		q.active = nil
+		close(q.changed)
+		q.changed = make(chan struct{})
+	}
+	if q.paused == nil {
+		q.paused = ctx.Err()
+	}
+	q.cancel()
+	q.cancel = nil
+	close(q.done)
+	close(q.changed)
+}
+
+// A flush marks a FIFO boundary so later arrivals cannot extend its wait.
+func (q *factoryQueue) boundary() uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if n := len(q.pending); n > 0 {
+		q.pending[n-1].boundary = true
+	}
+	return q.last
+}
+
+func (q *factoryQueue) wait(ctx context.Context, target uint64) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.paused == nil && ((len(q.active) > 0 && q.active[0].seq <= target) ||
+		(len(q.pending) > 0 && q.pending[0].seq <= target)) {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, q.failure, q.retry)
+		}
+		changed := q.changed
+		q.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		q.mu.Lock()
+	}
+	return errors.Join(q.failure, q.paused)
+}
+
+func (q *factoryQueue) stop(ctx context.Context) error {
+	err := q.wait(ctx, q.boundary())
+	q.mu.Lock()
+	stopping := q.cancel != nil
+	if stopping {
+		q.cancel()
+	}
+	done := q.done
+	q.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+	if stopping {
+		q.client.warn("shutdown interrupted factory delivery")
+	}
+	return err
+}
