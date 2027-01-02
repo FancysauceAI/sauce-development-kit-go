@@ -48,7 +48,7 @@ func factoryPayload(records []factoryRecord) Batch {
 	return b
 }
 
-func (q *factoryQueue) deliver(ctx context.Context, group []*queuedRun) error {
+func factoryRecords(group []*queuedRun) []factoryRecord {
 	var records []factoryRecord
 	for _, r := range group {
 		for i := range r.Events {
@@ -58,6 +58,10 @@ func (q *factoryQueue) deliver(ctx context.Context, group []*queuedRun) error {
 			records = append(records, factoryRecord{evidence: &r.Evidence[i]})
 		}
 	}
+	return records
+}
+
+func (q *factoryQueue) deliver(ctx context.Context, group []*queuedRun, records []factoryRecord) error {
 	var err error
 	for i := 0; i < len(records); i += maxFactoryRecords {
 		if err = q.submit(ctx, records[i:min(i+maxFactoryRecords, len(records))]); err != nil {
@@ -105,18 +109,18 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 		rejected := &HTTPError{status}
 		switch status {
 		case http.StatusNoContent:
-			clear(records)
+			q.resolve(records, "accepted")
 			return nil
 		case http.StatusConflict:
-			if !dropConflicts(records, conflicts) {
+			if !q.dropConflicts(records, conflicts) {
 				q.warn("factory conflict did not identify a submitted record, delivery paused")
 				return rejected
 			}
 			q.fail(fmt.Errorf("%w: dropped conflicting factory records", rejected))
 		case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
 			if count == 1 {
+				q.resolve(records, "dropped")
 				q.fail(fmt.Errorf("%w: dropped invalid or oversized factory record", rejected))
-				clear(records)
 				return nil
 			}
 			mid := len(records) / 2
@@ -133,7 +137,7 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 
 // A conflict within this request can name several attempts. Retry the first
 // alone to find out whether it also conflicts with an already stored record.
-func dropConflicts(records []factoryRecord, conflicts []conflict) bool {
+func (q *factoryQueue) dropConflicts(records []factoryRecord, conflicts []conflict) bool {
 	first := make(map[conflict]int)
 	for i, r := range records {
 		if r == (factoryRecord{}) || !slices.Contains(conflicts, r.identity()) {
@@ -143,13 +147,13 @@ func dropConflicts(records []factoryRecord, conflicts []conflict) bool {
 		if _, seen := first[id]; !seen {
 			first[id] = i
 		} else {
-			records[i] = factoryRecord{}
+			q.resolve(records[i:i+1], "dropped")
 			first[id] = -1 // Keep the first copy for the next request.
 		}
 	}
 	for _, i := range first {
 		if i >= 0 {
-			records[i] = factoryRecord{}
+			q.resolve(records[i:i+1], "dropped")
 		}
 	}
 	return len(first) != 0

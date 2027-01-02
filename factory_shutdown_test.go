@@ -13,7 +13,8 @@ import (
 func TestFactoryShutdownWarning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		warnings := make(chan string, 3)
-		c, err := Init(Config{APIKey: "fs_test", Name: "scheduler", Warn: func(msg string) { warnings <- msg }})
+		receipts := make(chan FactoryReceipt, 4)
+		c, err := Init(Config{APIKey: "fs_test", Name: "scheduler", FactoryReceipt: func(r FactoryReceipt) { receipts <- r }, Warn: func(msg string) { warnings <- msg }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -47,6 +48,15 @@ func TestFactoryShutdownWarning(t *testing.T) {
 			}
 		default:
 			t.Error("missing interruption warning before Shutdown returned")
+		}
+		if len(receipts) != 3 {
+			t.Fatalf("got %d shutdown receipts", len(receipts))
+		}
+		close(receipts)
+		for r := range receipts {
+			if r.Result != "waiting" {
+				t.Error(r)
+			}
 		}
 		close(release)
 		synctest.Wait()

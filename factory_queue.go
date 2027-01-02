@@ -32,6 +32,8 @@ type factoryQueue struct {
 	failure, paused, retry error
 	stopped                bool
 	warningCalls           int
+	receipts               factoryReceipts
+	records                []factoryRecord
 }
 
 func (q *factoryQueue) init(c *Client, send requestFunc, endpoint, dir string) {
@@ -81,6 +83,9 @@ func (q *factoryQueue) enqueue(b Batch, progress bool) {
 	full := run.file == "" && q.memory == factoryQueueLimit
 	if full {
 		i := slices.IndexFunc(q.pending, func(r *queuedRun) bool { return r.file == "" })
+		if q.receipts.callback != nil {
+			q.notify(factoryRecords(q.pending[i:i+1]), "dropped")
+		}
 		q.pending = slices.Delete(q.pending, i, i+1)
 		q.memory--
 		q.failure = errors.New("fancysauce: factory queue full, dropped oldest in-memory batch")
@@ -191,13 +196,15 @@ func (q *factoryQueue) run(ctx context.Context) {
 				break
 			}
 		}
+		q.records = factoryRecords(q.active)
 		q.mu.Unlock()
-		err := q.deliver(ctx, q.active)
+		err := q.deliver(ctx, q.active, q.records)
 		q.mu.Lock()
 		if err != nil {
 			q.paused = err
 			break
 		}
+		q.records = nil
 		q.active = nil
 		close(q.changed)
 		q.changed = make(chan struct{})
@@ -245,6 +252,10 @@ func (q *factoryQueue) stop(ctx context.Context) error {
 	err := q.wait(ctx, q.boundary())
 	q.mu.Lock()
 	q.stopped = true
+	if q.receipts.callback != nil {
+		q.notify(q.records, "waiting")
+		q.notify(factoryRecords(q.pending), "waiting")
+	}
 	// Never reenter a warning callback that may itself be waiting on Shutdown.
 	notify := q.cancel != nil && q.warningCalls == 0
 	if q.cancel != nil {

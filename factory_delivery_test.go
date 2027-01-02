@@ -282,7 +282,15 @@ func checkOverflow(t *testing.T, dir string) {
 		w.WriteHeader(204)
 	})
 	var warned atomic.Bool
-	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryOutbox: dir, Warn: func(msg string) {
+	var dropped atomic.Int32
+	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryOutbox: dir, FactoryReceipt: func(r fs.FactoryReceipt) {
+		if r.Result == "dropped" {
+			if r.JobID != "oldest" {
+				t.Errorf("wrong eviction receipt %v", r)
+			}
+			dropped.Add(1)
+		}
+	}, Warn: func(msg string) {
 		if strings.Contains(msg, "queue full") {
 			warned.Store(true)
 		}
@@ -307,7 +315,7 @@ func checkOverflow(t *testing.T, dir string) {
 	if err := c.Shutdown(t.Context()); err == nil || !warned.Load() {
 		t.Fatal("silent overflow")
 	}
-	if _, ok := jobs.Load("oldest/running"); ok || calls.Load() > 6 {
+	if _, ok := jobs.Load("oldest/running"); ok || calls.Load() > 6 || dropped.Load() != 3 {
 		t.Fatal("wrong eviction order or missing coalescing", calls.Load())
 	}
 	for i := range 256 {

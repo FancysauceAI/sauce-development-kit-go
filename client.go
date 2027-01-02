@@ -38,6 +38,8 @@ type Config struct {
 	DisableFactoryAttribution bool
 	// FactoryOutbox optionally persists pending factory batches in a private directory.
 	FactoryOutbox string
+	// FactoryReceipt receives per-record outcomes outside the delivery locks.
+	FactoryReceipt func(FactoryReceipt)
 	// Content defaults to ContentFull. ContentNone disables prompt and response capture.
 	Content ContentMode
 	// Redact receives serialized content and its attribute name. Errors drop the value.
@@ -112,6 +114,7 @@ func Init(cfg Config) (*Client, error) {
 	c.post = send.post
 	c.initTracing(cfg)
 	if !cfg.DisableFactoryAttribution {
+		c.factory.receipts.callback = cfg.FactoryReceipt
 		c.factory.init(c, send, base, cfg.FactoryOutbox)
 	}
 	return c, nil

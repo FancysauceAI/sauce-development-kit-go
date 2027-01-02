@@ -246,6 +246,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	} else {
 		select {
 		case <-c.shutdown:
+			c.factory.drainReceipts(true)
 			return c.shutdownErr
 		default:
 		}
@@ -255,5 +256,6 @@ func (c *Client) Shutdown(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+	c.factory.drainReceipts(true)
 	return c.shutdownErr
 }
