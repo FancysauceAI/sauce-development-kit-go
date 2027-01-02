@@ -205,3 +205,29 @@ func TestHangingReceiverAndMidStepShutdown(t *testing.T) {
 		}
 	}
 }
+
+func TestProgressLateInstallation(t *testing.T) {
+	endpoint := factoryReceiver(t, func(w http.ResponseWriter, _ fs.Batch) { w.WriteHeader(204) })
+	c, _ := deliveryClient(t, fs.Config{Endpoint: endpoint})
+	f, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := f.Job("job").Codex(t.Context(), fs.Step{Name: "review"}, func(ctx context.Context, _ []string) (fs.Result, error) {
+		fs.ReportProgress(ctx, fs.Result{SessionID: "thread"})
+		fs.ReportProgress(ctx, fs.Result{InstallID: "install"})
+		r := fs.Request{TurnID: "turn", ResponseID: "response"}
+		fs.ReportProgress(ctx, fs.Result{Requests: []fs.Request{r}})
+		if err := c.ForceFlush(ctx); err != nil {
+			return fs.Result{}, err
+		}
+		r.EventUUID = "4ceb4b67-6715-5b3e-f497-cb440068e1b8"
+		return fs.Result{SessionID: "thread", Requests: []fs.Request{r}}, nil
+	})
+	if err != nil || len(b.Events) != 3 || len(b.Evidence) != 2 || b.Evidence[1].EventUUID != "" || b.Evidence[1].SessionID != "thread" || b.Evidence[1].InstallID != "install" {
+		t.Fatal("missing or amended live claim", err, b)
+	}
+	if err := c.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}

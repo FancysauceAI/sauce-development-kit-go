@@ -39,32 +39,10 @@ func (p *stepProgress) event(kind string, obs Observation) Event {
 		EventKey: key(kind, l.TenantID, l.IntegrationID, l.Host, l.LaunchID)}
 }
 
-// The first verified session and each request key are immutable for this launch.
 func (p *stepProgress) record(r Result, final *Observation) {
 	var delta Batch
 	if !r.NoCollector {
-		id := p.job.CollectorInstallID(r.InstallID)
-		if p.launch.InstallID == "" && id != "" {
-			p.launch.InstallID = id
-			delta.Evidence = append(delta.Evidence, p.launch)
-		}
-		if p.launch.InstallID != "" && (id == "" || id == p.launch.InstallID) {
-			if p.session == "" && validID(r.SessionID) {
-				p.session = r.SessionID
-				if final == nil {
-					delta.Events = append(delta.Events, p.event("session", p.linked(p.start.Observation)))
-				}
-			}
-			if p.session != "" && (r.SessionID == "" || r.SessionID == p.session) {
-				for _, request := range r.Requests {
-					row, ok := p.launch.request(p.session, request)
-					if ok && !p.seen[row.EventKey] {
-						p.seen[row.EventKey] = true
-						delta.Evidence = append(delta.Evidence, row)
-					}
-				}
-			}
-		}
+		p.identities(&delta, r, final == nil)
 	}
 	if final != nil {
 		delta.Events = append(delta.Events, p.event("finish", p.linked(*final)))
@@ -74,8 +52,39 @@ func (p *stepProgress) record(r Result, final *Observation) {
 	}
 }
 
+// Session and installation may arrive in either order. Only the first verified
+// pair and the first complete claim for each request key can be published.
+func (p *stepProgress) identities(delta *Batch, r Result, live bool) {
+	id := p.job.CollectorInstallID(r.InstallID)
+	if id != "" && p.launch.InstallID != "" && id != p.launch.InstallID ||
+		r.SessionID != "" && p.session != "" && r.SessionID != p.session {
+		return
+	}
+	linked := p.session != "" && p.launch.InstallID != ""
+	if p.launch.InstallID == "" && id != "" {
+		p.launch.InstallID = id
+		delta.Evidence = append(delta.Evidence, p.launch)
+	}
+	if validID(r.SessionID) {
+		p.session = r.SessionID
+	}
+	if p.session == "" || p.launch.InstallID == "" {
+		return
+	}
+	if live && !linked {
+		delta.Events = append(delta.Events, p.event("session", p.linked(p.start.Observation)))
+	}
+	for _, request := range r.Requests {
+		row, ok := p.launch.request(p.session, request)
+		if ok && !p.seen[row.EventKey] {
+			p.seen[row.EventKey] = true
+			delta.Evidence = append(delta.Evidence, row)
+		}
+	}
+}
+
 func (p *stepProgress) linked(obs Observation) Observation {
-	if p.session != "" {
+	if p.session != "" && p.launch.InstallID != "" {
 		obs.Links = append(slices.Clone(obs.Links), Link{Kind: "original_session", Source: p.launch.Provider, InstallID: p.launch.InstallID, ID: p.session})
 	}
 	return obs
