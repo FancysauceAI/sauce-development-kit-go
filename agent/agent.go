@@ -185,7 +185,7 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	err = run(stream{ctx, input, lines})
 	stop()
 	input.Close()
-	if ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil {
 		_ = stopGroup(cmd)
 	} else {
 		_ = cmd.Process.Kill()

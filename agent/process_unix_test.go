@@ -12,6 +12,15 @@ import (
 )
 
 func TestWorkerCancellationStopsGroup(t *testing.T) {
+	checkWorkerGroup(t, context.Canceled)
+}
+
+func TestWorkerErrorStopsGroup(t *testing.T) {
+	checkWorkerGroup(t, errors.New("invalid worker reply"))
+}
+
+func checkWorkerGroup(t *testing.T, want error) {
+	t.Helper()
 	dir := t.TempDir()
 	w := Worker{Home: dir, Dir: dir}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -30,11 +39,14 @@ wait`
 		if _, err := s.read(&ready); err != nil || !ready {
 			t.Fatal("child not ready", err)
 		}
+		if want != context.Canceled {
+			return want
+		}
 		cancel()
 		_, err := s.read(&ready)
 		return err
 	})
-	if !errors.Is(err, context.Canceled) {
+	if !errors.Is(err, want) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "stopped")); err != nil {
@@ -42,6 +54,6 @@ wait`
 	}
 	time.Sleep(650 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(dir, "changed")); !os.IsNotExist(err) {
-		t.Fatal("child survived cancellation", err)
+		t.Fatal("child survived worker failure", err)
 	}
 }
