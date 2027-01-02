@@ -13,25 +13,32 @@ import (
 )
 
 type outboxFile struct {
-	Endpoint string `json:"endpoint"`
-	Batch    Batch  `json:"batch"`
+	Endpoint  string `json:"endpoint"`
+	Batch     Batch  `json:"batch"`
+	Recovered bool   `json:"recovered,omitempty"`
 }
 
 func (q *factoryQueue) restore() {
-	entries, err := os.ReadDir(q.dir)
-	if errors.Is(err, os.ErrNotExist) {
+	if err := prepareOutbox(q.dir); err != nil {
+		q.fail(errOutboxWrite)
 		return
 	}
-	if err != nil || (len(entries) > 0 && !privateDir(q.dir)) {
-		q.fail(errors.New("fancysauce: cannot read a private factory outbox"))
+	q.openOwner()
+	entries, err := os.ReadDir(q.dir)
+	if err != nil {
+		q.fail(errors.New("fancysauce: cannot read factory outbox"))
 		return
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		path := filepath.Join(q.dir, name)
+		if entry.IsDir() && q.owner != nil && strings.HasPrefix(name, q.ownerPrefix()) && path != q.owner.Name() {
+			q.recoverOwner(path)
+			continue
+		}
 		if !entry.Type().IsRegular() {
 			continue
 		}
-		path := filepath.Join(q.dir, name)
 		if strings.HasPrefix(name, ".pending-") {
 			if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > 24*time.Hour {
 				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -40,33 +47,62 @@ func (q *factoryQueue) restore() {
 			}
 			continue
 		}
-		if !strings.HasPrefix(name, "factory-") || !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue // Another sender finished this file after ReadDir.
-		}
-		var f outboxFile
-		if err != nil || json.Unmarshal(data, &f) != nil || f.Endpoint == "" || len(f.Batch.Events)+len(f.Batch.Evidence) == 0 {
-			q.fail(fmt.Errorf("fancysauce: cannot restore factory batch %q", name))
-			continue
-		}
-		if f.Endpoint == q.endpoint {
-			q.append(&queuedRun{Batch: f.Batch, file: path})
-		} else {
-			q.client.warn("factory outbox contains batches for another endpoint")
+		if isBatch(name) {
+			q.restoreBatch(path)
 		}
 	}
 }
 
+func isBatch(name string) bool {
+	return strings.HasPrefix(name, "factory-") && strings.HasSuffix(name, ".json")
+}
+
+func (q *factoryQueue) restoreBatch(path string) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return // Another sender finished this file after ReadDir.
+	}
+	var f outboxFile
+	if err != nil || json.Unmarshal(data, &f) != nil || f.Endpoint == "" || len(f.Batch.Events)+len(f.Batch.Evidence) == 0 {
+		q.fail(fmt.Errorf("fancysauce: cannot restore factory batch %q", filepath.Base(path)))
+		return
+	}
+	if f.Endpoint != q.endpoint {
+		q.client.warn("factory outbox contains batches for another endpoint")
+		return
+	}
+	if q.owner != nil {
+		// Claim the pending batch while the previous owner's lock is held.
+		dst := filepath.Join(q.owner.Name(), "factory-"+rand.Text()+".json")
+		if err := os.Rename(path, dst); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				q.fail(errors.New("fancysauce: cannot claim factory batch"))
+			}
+			return
+		}
+		path = dst
+	}
+	if f.Recovered && len(f.Batch.Events) == 1 {
+		_ = q.rememberEnd(f.Batch.Events[0], true)
+	}
+	q.append(&queuedRun{Batch: f.Batch, file: path, recovered: f.Recovered})
+}
+
+var errOutboxWrite = errors.New("fancysauce: cannot persist factory batch, keeping it in memory")
+
 func (q *factoryQueue) save(r *queuedRun) error {
 	path := r.file
 	if path == "" {
-		path = filepath.Join(q.dir, "factory-"+rand.Text()+".json")
+		dir := q.dir
+		if q.owner != nil {
+			dir = q.owner.Name()
+		} else if err := prepareOutbox(dir); err != nil {
+			return errOutboxWrite
+		}
+		path = filepath.Join(dir, "factory-"+rand.Text()+".json")
 	}
-	if err := writeOutbox(path, outboxFile{q.endpoint, r.Batch}); err != nil {
-		return errors.New("fancysauce: cannot persist factory batch, keeping it in memory")
+	if err := writeOutbox(path, outboxFile{q.endpoint, r.Batch, r.recovered}); err != nil {
+		return errOutboxWrite
 	}
 	r.file = path
 	return nil
@@ -77,8 +113,7 @@ func privateDir(dir string) bool {
 	return err == nil && info.IsDir() && (runtime.GOOS == "windows" || info.Mode().Perm() == 0700)
 }
 
-func writeOutbox(path string, data outboxFile) error {
-	dir := filepath.Dir(path)
+func prepareOutbox(dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
@@ -101,6 +136,14 @@ func writeOutbox(path string, data outboxFile) error {
 			return os.ErrPermission
 		}
 	}
+	return nil
+}
+
+func writeOutbox(path string, data any) error {
+	dir := filepath.Dir(path)
+	if !privateDir(dir) {
+		return os.ErrPermission
+	}
 	tmp, err := os.CreateTemp(dir, ".pending-*")
 	if err != nil {
 		return err
@@ -119,14 +162,24 @@ func writeOutbox(path string, data outboxFile) error {
 }
 
 func (q *factoryQueue) checkpoint(r *queuedRun, original int) {
+	// Shutdown can return before a cancelled HTTP request finishes. Once
+	// the lock is gone, only the next owner may change these files.
+	q.mu.Lock()
+	if q.stopped {
+		q.mu.Unlock()
+		return
+	}
+	var failure error
 	switch n := len(r.Events) + len(r.Evidence); {
 	case n == 0:
 		if err := os.Remove(r.file); err != nil && !errors.Is(err, os.ErrNotExist) {
-			q.fail(errors.New("fancysauce: cannot remove completed factory batch"))
+			failure = errors.New("fancysauce: cannot remove completed factory batch")
 		}
 	case n < original:
-		if err := q.save(r); err != nil {
-			q.fail(err)
-		}
+		failure = q.save(r)
+	}
+	q.mu.Unlock()
+	if failure != nil {
+		q.fail(failure)
 	}
 }

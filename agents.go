@@ -156,8 +156,16 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	if err != nil {
 		return Batch{}, err
 	}
-	if j.factory.client.factory.ended(j.factory.scope, obs) {
+	q := &j.factory.client.factory
+	ended, recovered := q.ended(j.factory.scope, obs)
+	if ended && !recovered {
 		return Batch{}, ErrObservationConflict
+	}
+	if q.owner != nil {
+		if !q.beginStep() {
+			return Batch{}, errClosed
+		}
+		defer q.endStep()
 	}
 	obs.Role = "agent"
 	if step.LaunchID == "" {
@@ -174,6 +182,11 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		"FANCYSAUCE_FACTORY_NAMESPACE=" + j.factory.namespace,
 		"FANCYSAUCE_FACTORY_RUN_ENV=SOUS_RUN_ID", "SOUS_RUN_ID=" + j.id,
 		"FANCYSAUCE_FACTORY_LAUNCH_ENV=SOUS_LAUNCH_ID", "SOUS_LAUNCH_ID=" + step.LaunchID,
+	}
+	if recovered {
+		q.warn("factory attempt was automatically cancelled, use a new attempt number to record a retry")
+		_, err := invoke(context.WithValue(ctx, progressKey{}, (*stepProgress)(nil)), env)
+		return Batch{}, err
 	}
 	obs.StartedAt, obs.Status = time.Now().UTC(), "running"
 	p := &stepProgress{job: j, launch: launch, seen: make(map[string]bool)}

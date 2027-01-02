@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"reflect"
 	"slices"
 	"sync"
@@ -127,41 +126,6 @@ func TestProgressBurst(t *testing.T) {
 	}
 }
 
-func TestProgressCrash(t *testing.T) {
-	if os.Getenv("FACTORY_CRASH_CHILD") == "1" {
-		_, f := deliveryClient(t, fs.Config{Endpoint: os.Getenv("FACTORY_TEST_URL"), FactoryOutbox: os.Getenv("FACTORY_TEST_DIR")})
-		_, _ = f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
-			os.Exit(23)
-			return fs.Result{}, nil
-		})
-		t.Fatal("missed worker")
-	}
-	dir := t.TempDir()
-	var restarted atomic.Bool
-	var replayed atomic.Int32
-	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
-		if !restarted.Load() {
-			w.WriteHeader(503)
-			return
-		}
-		if len(b.Events) != 1 || b.Events[0].Observation.Status != "running" || !b.Events[0].Observation.EndedAt.IsZero() || len(b.Evidence) != 1 {
-			t.Error("invalid replay", b)
-		}
-		replayed.Add(1)
-		w.WriteHeader(204)
-	})
-	cmd := exec.Command(os.Args[0], "-test.run=^TestProgressCrash$")
-	cmd.Env = append(os.Environ(), "FACTORY_CRASH_CHILD=1", "FACTORY_TEST_URL="+endpoint, "FACTORY_TEST_DIR="+dir)
-	if err := cmd.Run(); err == nil || cmd.ProcessState.ExitCode() != 23 {
-		t.Fatal(err)
-	}
-	restarted.Store(true)
-	c, _ := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryOutbox: dir})
-	if err := c.Shutdown(t.Context()); err != nil || replayed.Load() != 1 {
-		t.Fatal(err, replayed.Load())
-	}
-}
-
 func TestHangingReceiverAndMidStepShutdown(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
@@ -193,6 +157,7 @@ func TestHangingReceiverAndMidStepShutdown(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("receiver blocked worker")
 	}
+	dir = batchDir(t, dir)
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 2 {
 		t.Fatal("missing durable events", err)

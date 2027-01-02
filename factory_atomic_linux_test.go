@@ -18,11 +18,12 @@ func TestFactoryAtomicPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer syscall.Close(fd)
+	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) { w.WriteHeader(403) })
+	_, f := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryOutbox: dir})
+	dir = batchDir(t, dir)
 	if _, err := syscall.InotifyAddWatch(fd, dir, syscall.IN_MOVED_TO); err != nil {
 		t.Fatal(err)
 	}
-	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) { w.WriteHeader(403) })
-	_, f := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryOutbox: dir})
 	runStep(t, f, "job")
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 2 {

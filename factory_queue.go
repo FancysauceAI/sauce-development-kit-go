@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"os"
 	"slices"
 	"sync"
 	"time"
@@ -13,10 +14,11 @@ const factoryQueueLimit = 512
 
 type queuedRun struct {
 	Batch
-	file     string
-	seq      uint64
-	boundary bool
-	ready    time.Time
+	file      string
+	recovered bool
+	seq       uint64
+	boundary  bool
+	ready     time.Time
 }
 
 type factoryQueue struct {
@@ -25,6 +27,8 @@ type factoryQueue struct {
 	client        *Client
 	send          requestFunc
 	endpoint, dir string
+	owner         *os.File
+	steps         int
 
 	mu                     sync.Mutex
 	pending, active        []*queuedRun
@@ -50,7 +54,7 @@ func (q *factoryQueue) init(c *Client, send requestFunc, endpoint, dir string) {
 }
 
 // The caller owns the returned batch, including its nested links.
-func (q *factoryQueue) enqueue(b Batch, progress bool) {
+func (q *factoryQueue) enqueue(b Batch, progress bool, open string) {
 	b.Events = slices.Clone(b.Events)
 	for i := range b.Events {
 		b.Events[i].Observation.Links = slices.Clone(b.Events[i].Observation.Links)
@@ -61,8 +65,16 @@ func (q *factoryQueue) enqueue(b Batch, progress bool) {
 		run.ready = time.Now().Add(time.Second)
 	}
 	if q.dir != "" {
+		if open != "" {
+			run.file = finalPath(open)
+		}
 		if err := q.save(run); err != nil {
+			run.file = ""
 			q.fail(err)
+		}
+		if !q.retire(open) {
+			// Keep the final on disk until recovery can retire the open record.
+			return
 		}
 	}
 
@@ -253,6 +265,7 @@ func (q *factoryQueue) stop(ctx context.Context) error {
 	err := q.wait(ctx, q.boundary())
 	q.mu.Lock()
 	q.stopped = true
+	q.releaseOwner()
 	if q.receipts.callback != nil {
 		q.notify(q.records, "waiting")
 		q.notify(factoryRecords(q.pending), "waiting")

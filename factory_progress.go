@@ -27,6 +27,7 @@ type stepProgress struct {
 	job     Job
 	launch  Evidence
 	start   Event
+	open    string
 	session string
 	seen    map[string]bool
 	batch   Batch
@@ -46,7 +47,12 @@ func (p *stepProgress) record(r Result, final *Observation) error {
 	}
 	if final != nil {
 		end := p.event("finish", p.linked(*final))
-		if err := p.job.factory.client.factory.rememberEnd(end); err != nil {
+		q := &p.job.factory.client.factory
+		if err := q.rememberEnd(end, false); err != nil {
+			// Another writer on this client already ended this attempt.
+			if err == ErrObservationConflict {
+				q.retire(p.open)
+			}
 			return err
 		}
 		delta.Events = append(delta.Events, end)
@@ -98,5 +104,10 @@ func (p *stepProgress) linked(obs Observation) Observation {
 func (p *stepProgress) queue(delta Batch, progress bool) {
 	p.batch.Events = append(p.batch.Events, delta.Events...)
 	p.batch.Evidence = append(p.batch.Evidence, delta.Evidence...)
-	p.job.factory.client.factory.enqueue(delta, progress)
+	open := p.open
+	if !p.done {
+		p.track()
+		open = ""
+	}
+	p.job.factory.client.factory.enqueue(delta, progress, open)
 }

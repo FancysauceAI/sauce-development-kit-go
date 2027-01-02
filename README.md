@@ -172,8 +172,8 @@ Supply the original start time and the same job, step, visit and attempt after
 a restart. You can send the end alone, including `Role: "agent"` for a crashed
 worker. Terminal statuses are `completed`, `succeeded`, `failed`, `cancelled`
 and `skipped`. The job and step supply identities and handoff links. Replaying
-the same input produces identical records. Each client remembers the latest 4,096 finished attempts across agent
-runs and observations. A different end for a remembered attempt returns
+the same input produces identical records. Each client remembers the latest
+4,096 finished attempts across agent runs and observations. A different end for a remembered attempt returns
 `ErrObservationConflict`. Increment `Step.Attempt` for another run. A
 rejected end leaves the cache so you can send a correction.
 
@@ -203,11 +203,39 @@ The sender joins small batches and limits each request to 250 records and 512 Ki
 HTTP 401 or 403 pauses **all factory delivery on that client** until you initialize a new client. A 403 for one unregistered host also blocks other hosts on the same client. Use a separate client per registered host, with a separate outbox for each, to isolate delivery failures.
 
 - Up to 512 batches can wait without a copy on disk, including batches whose outbox write failed. When full, the queue drops the oldest of those batches.
-- Set `Config.FactoryOutbox` to a dedicated private directory for restart recovery. The SDK saves the start before invoking the worker. After a crash, replay leaves an unfinished step running. Each batch and its endpoint are written with directory mode `0700` and file mode `0600` on Unix. On Windows, restrict access through the directory ACL. The SDK stores no API key. The next `Init` with that directory replays pending records only to the original endpoint using the current key. Use a separate directory per tenant. A failed write falls back to memory.
+- Set `Config.FactoryOutbox` to a dedicated private directory for restart recovery. The SDK saves the start before invoking the worker. Each batch and its endpoint are written with directory mode `0700` and file mode `0600` on Unix. On Windows, restrict access through the directory ACL. The SDK stores no API key. The next `Init` with that directory replays pending records only to the original endpoint using the current key. Use a separate directory per tenant. A failed write falls back to memory.
 - `Config.FactoryReceipt` receives a `FactoryReceipt` for each automatically queued record with its job ID, event key, record type and result (`accepted`, `dropped` or `waiting` at shutdown). Keep the handler short and concurrency-safe. After delivery stops, `Shutdown` gives pending and running callbacks up to 100 ms to finish, even if its context has expired. It then skips callbacks that have yet to start. A callback already running may finish later.
 - `Config.Warn` receives diagnostics. Recovered retries allow a successful flush. Dropped records, outbox errors and paused delivery remain visible in errors from `ForceFlush` and `Shutdown`. Only persisted data survives exit.
 
 For manual imports, `factory.Send(ctx, batch)` still makes one request. Keep manual batches within the same limits. The receiver accepts an identical record again with HTTP 204, so resending an unchanged batch is safe.
+
+### When a program dies during a step
+
+With `FactoryOutbox`, each client locks a private subdirectory. The next
+`Init` with the same directory and endpoint skips live clients and recovers
+pending batches from unlocked directories. For each unfinished `job.Claude`
+or `job.Codex` launch, it records `cancelled` at the last saved activity,
+keeping the original start, links and finish key. A saved final event always
+wins. The step ends with the program, even if the agent survives briefly,
+because the program can no longer read the result.
+
+Open records contain the endpoint, launch ID, start event and activity time.
+They are updated with progress and removed after the final batch is saved.
+`Shutdown` retains the lock while an agent step is running. Empty directories
+are removed when the lock is released. Pending batches stay for replay.
+
+Increment `Step.Attempt` for a retry. Reusing an automatically cancelled
+attempt on the recovering client runs the work with a warning and sends no
+second set of factory records. A different end through `Observe` returns
+`ErrObservationConflict`.
+
+The SDK never closes steps started with `Observe`. Another process can finish
+them after a restart. Without an outbox, a killed program leaves an agent step
+running. Use `Observe` with the original `Step.LaunchID` to close it manually.
+Automatic closure requires a writable private directory and working directory
+locks on Linux, macOS or supported BSDs. On Windows or when locks are
+unavailable, the SDK warns and continues ordinary outbox delivery without
+automatic closure.
 
 ### Run agents without SDK factory attribution
 

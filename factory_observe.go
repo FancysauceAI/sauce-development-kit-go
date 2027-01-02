@@ -54,15 +54,21 @@ func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, err
 		event.EventKey = key("finish", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID)
 	}
 	q := &j.factory.client.factory
+	if q.owner != nil {
+		if !q.beginStep() {
+			return Batch{}, errClosed
+		}
+		defer q.endStep()
+	}
 	if phase == "finish" {
-		if err := q.rememberEnd(event); err != nil {
+		if err := q.rememberEnd(event, false); err != nil {
 			return Batch{}, err
 		}
 	} else if _, err := json.Marshal(event); err != nil {
 		return Batch{}, err
 	}
 	batch := Batch{Events: []Event{event}}
-	q.enqueue(batch, false)
+	q.enqueue(batch, false, "")
 	return batch, nil
 }
 
@@ -75,23 +81,27 @@ func observationKey(scope Scope, obs Observation, phase string) string {
 const factoryEndLimit = 4096
 
 type factoryEnd struct {
-	id     string
-	digest [sha256.Size]byte
+	id        string
+	digest    [sha256.Size]byte
+	recovered bool
 }
 
-func (q *factoryQueue) ended(scope Scope, obs Observation) bool {
+func (q *factoryQueue) ended(scope Scope, obs Observation) (ended, recovered bool) {
 	id := observationKey(scope, obs, "finish")
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.ends[id] != nil
+	if entry := q.ends[id]; entry != nil {
+		return true, entry.Value.(factoryEnd).recovered
+	}
+	return false, false
 }
 
-func (q *factoryQueue) rememberEnd(e Event) error {
+func (q *factoryQueue) rememberEnd(e Event, recovered bool) error {
 	data, err := json.Marshal(e.Observation)
 	if err != nil {
 		return err
 	}
-	end := factoryEnd{observationKey(e.Scope, e.Observation, "finish"), sha256.Sum256(data)}
+	end := factoryEnd{observationKey(e.Scope, e.Observation, "finish"), sha256.Sum256(data), recovered}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if old := q.ends[end.id]; old != nil {
