@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"maps"
 	"os"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,10 +13,13 @@ import (
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
 )
 
-// Codex verifies either a reviewed plugin or an operator-pinned managed hook.
+// Codex uses the local app server and discovers trusted collector hooks.
 // DisableRawEvents keeps session attribution without claiming response IDs.
 type Codex struct {
 	Worker
+	CodexHome, Sandbox string
+	// Config supplies Codex -c overrides as TOML values. SDK settings take precedence.
+	Config   map[string]string `json:"-"`
 	PluginID string
 	// ManagedHook is the absolute wrapper path in the system hook policy.
 	// It is mutually exclusive with PluginID. The SDK never grants hook trust.
@@ -26,184 +27,59 @@ type Codex struct {
 	DisableRawEvents bool
 }
 
-var pluginID = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview|-staging)?@[a-z0-9._-]+$`)
-
-var managedPath = regexp.MustCompile(`^/[a-zA-Z0-9_./+-]+$`)
-
-type codexCollector struct {
-	plugin, managed string
-	requireStop     bool
-}
-
-func (c codexCollector) valid() bool {
-	if c.managed == "" {
-		return pluginID.MatchString(c.plugin)
-	}
-	return c.plugin == "" && managedPath.MatchString(c.managed) && filepath.Clean(c.managed) == c.managed && c.managed != "/"
-}
-
-// Run performs one read-only turn and returns the provider result and batch.
+// Run sends one prompt and returns the provider result and batch.
 func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string) (Result, error) {
 	var result Result
 	w, err := a.Worker.validate()
 	if err != nil {
 		return result, err
 	}
-	var collector codexCollector
-	if job.FactoryAttributionEnabled() {
-		collector = codexCollector{plugin: a.PluginID, managed: a.ManagedHook, requireStop: w.PersistSession}
-		if !collector.valid() {
-			return result, errors.New("agent: expected either a FancyTab Codex plugin ID or an absolute managed hook path")
-		}
+	home, err := w.configDir("CODEX_HOME", a.CodexHome, ".codex")
+	if err != nil {
+		return result, err
 	}
-	if w.BaseURL == "" {
-		w.BaseURL = "https://api.openai.com/v1"
+	collector := codexCollector{job: job, home: home, plugin: a.PluginID, managed: a.ManagedHook, requireStop: !w.Ephemeral}
+	if job.FactoryAttributionEnabled() && (a.PluginID != "" || a.ManagedHook != "") && !collector.valid() {
+		return result, errors.New("agent: expected a collector plugin ID or an absolute managed hook path")
 	}
 	result.Batch, err = job.Codex(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
-		home := filepath.Join(w.Home, ".codex")
-		if collector == (codexCollector{}) {
-			if err := os.MkdirAll(home, 0700); err != nil {
-				return fs.Result{}, err
-			}
+		ids := fs.Result{NoCollector: true}
+		if err := os.MkdirAll(home, 0700); err != nil {
+			return ids, err
 		}
-		var ids fs.Result
-		env = append(env, "CODEX_HOME="+home, "FACTORY_MODEL_KEY="+w.APIKey)
-		provider := `{name="Factory",base_url=` + strconv.Quote(w.BaseURL) + `,env_key="FACTORY_MODEL_KEY",wire_api="responses"}`
-		args := []string{
-			"app-server", "-c", `model_provider="factory"`, "-c", "model_providers.factory=" + provider,
-			"-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
+		env = append(env, "CODEX_HOME="+home)
+		args := []string{"app-server"}
+		for _, key := range slices.Sorted(maps.Keys(a.Config)) {
+			if key == "" || key != strings.TrimSpace(key) || strings.ContainsAny(key, "=\n\r") {
+				return ids, errors.New("agent: invalid Codex config key")
+			}
+			if key == "analytics.enabled" || key == "check_for_update_on_startup" ||
+				(key == "model" && w.Model != "") || (key == "sandbox_mode" && a.Sandbox != "") ||
+				(key == "openai_base_url" && w.BaseURL != "") ||
+				(w.APIKey != "" && (key == "model_provider" || key == "model_providers.factory")) ||
+				(w.MCPServers != nil && (key == "mcp_servers" || strings.HasPrefix(key, "mcp_servers."))) {
+				continue
+			}
+			args = append(args, "-c", key+"="+a.Config[key])
+		}
+		args = append(args, "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false")
+		if w.APIKey != "" {
+			env = append(env, "FACTORY_MODEL_KEY="+w.APIKey)
+			base := w.BaseURL
+			if base == "" {
+				base = "https://api.openai.com/v1"
+			}
+			provider := `{name="Factory",base_url=` + strconv.Quote(base) + `,env_key="FACTORY_MODEL_KEY",wire_api="responses"}`
+			args = append(args, "-c", `model_provider="factory"`, "-c", "model_providers.factory="+provider)
+		} else if w.BaseURL != "" {
+			args = append(args, "-c", "openai_base_url="+strconv.Quote(w.BaseURL))
 		}
 		err := w.execute(ctx, "codex", args, env, func(s stream) error {
-			return (&server{stream: s}).turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
+			return (&server{stream: s, sandbox: a.Sandbox}).turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
 		})
 		return ids, err
 	})
 	return result, err
-}
-
-type hook struct {
-	Source, SourcePath, EventName, PluginID         string
-	HandlerType, Command, Matcher                   string
-	TrustStatus, Status, CurrentHash, ExecutionMode string
-	DisplayOrder                                    int
-	Enabled, Async, IsManaged                       bool
-}
-
-type codexReply struct {
-	ModelProvider string
-	Thread        struct{ ID string }
-	Turn          struct{ ID string }
-	Data          []struct {
-		Hooks  []hook
-		Errors []json.RawMessage
-	}
-}
-
-func (c codexCollector) matches(h hook) bool {
-	if c.managed != "" {
-		switch h.Source {
-		case "system", "mdm", "cloudRequirements", "cloudManagedConfig", "legacyManagedConfigFile", "legacyManagedConfigMdm":
-			return h.PluginID == "" && h.IsManaged && h.TrustStatus == "managed"
-		}
-		return false
-	}
-	return h.Source == "plugin" && h.PluginID == c.plugin && (h.TrustStatus == "trusted" || h.TrustStatus == "managed")
-}
-
-func (c codexCollector) command(h hook) bool {
-	if c.managed != "" {
-		event := strings.ToUpper(h.EventName[:1]) + h.EventName[1:]
-		return h.Command == c.managed+" "+event
-	}
-	root := filepath.Dir(h.SourcePath)
-	if h.Command == `node "`+filepath.Join(root, "dist/agents/codex/collect.mjs")+`"` {
-		return true
-	}
-	return (h.Command == `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent codex` ||
-		h.Command == `bash "`+filepath.Join(root, goLauncher)+`" collect --agent codex`) && checkGoBundle(root) == nil
-}
-
-func (r codexReply) required(collector codexCollector) (map[string]hook, error) {
-	if len(r.Data) != 1 || len(r.Data[0].Errors) != 0 || !collector.valid() {
-		return nil, errors.New("agent: cannot verify Codex hooks")
-	}
-	found := map[string]hook{}
-	for _, h := range r.Data[0].Hooks {
-		if h.EventName != "sessionStart" && h.EventName != "userPromptSubmit" && !(collector.requireStop && h.EventName == "stop") {
-			continue
-		}
-		if collector.managed != "" {
-			if !strings.HasPrefix(h.Command, collector.managed+" ") {
-				continue
-			}
-		} else if h.Source != "plugin" || h.PluginID != collector.plugin {
-			continue
-		}
-		if !collector.matches(h) {
-			return nil, errors.New("agent: untrusted Codex hook, check the worker policy or /hooks")
-		}
-		if _, ok := found[h.EventName]; ok || !filepath.IsAbs(h.SourcePath) || !h.Enabled || h.Async || h.Matcher != "" || h.HandlerType != "command" || !collector.command(h) {
-			return nil, errors.New("agent: incompatible Codex hook")
-		}
-		found[h.EventName] = h
-	}
-	if found["sessionStart"].Command == "" || found["userPromptSubmit"].Command == "" || (collector.requireStop && found["stop"].Command == "") {
-		return nil, errors.New("agent: missing Codex factory hooks")
-	}
-	start := found["sessionStart"]
-	for _, h := range found {
-		if h.Source != start.Source || h.SourcePath != start.SourcePath || (collector.plugin != "" && h.Command != start.Command) {
-			return nil, errors.New("agent: inconsistent Codex hook sources")
-		}
-	}
-	return found, nil
-}
-
-type frame struct {
-	ID     *int
-	Method string
-	Error  json.RawMessage
-	Result *codexReply
-	Params struct {
-		ThreadID, TurnID, ResponseID string
-		Run                          hook
-		Turn, Usage, TokenUsage      json.RawMessage
-	}
-}
-
-type server struct {
-	stream
-	sequence int
-	early    []frame
-}
-
-func (s *server) request(method string, params any) (*codexReply, error) {
-	s.sequence++
-	if err := s.send(map[string]any{"id": s.sequence, "method": method, "params": params}); err != nil {
-		return nil, err
-	}
-	buffered := 0
-	for {
-		var f frame
-		raw, err := s.read(&f)
-		if err != nil {
-			return nil, err
-		}
-		if f.ID == nil {
-			if method == "turn/start" {
-				buffered += len(raw)
-				if buffered > 4<<20 || len(s.early) >= 128 {
-					return nil, errors.New("agent: excessive early Codex notifications")
-				}
-				s.early = append(s.early, f)
-			}
-			continue
-		}
-		if *f.ID != s.sequence || f.Method != "" || f.Error != nil || f.Result == nil {
-			return nil, fmt.Errorf("agent: Codex rejected %s", method)
-		}
-		return f.Result, nil
-	}
 }
 
 func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEvents bool, out *Result, ids *fs.Result) error {
@@ -217,44 +93,64 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	if err = s.send(map[string]any{"method": "initialized", "params": struct{}{}}); err != nil {
 		return err
 	}
+	enabled := collector.job.FactoryAttributionEnabled()
 	var reviewed, hooks map[string]hook
-	if collector != (codexCollector{}) {
+	if enabled {
 		list, err := s.request("hooks/list", map[string]any{"cwds": []string{w.Dir}})
 		if err != nil {
 			return err
 		}
 		reviewed, err = list.required(collector)
-		if err != nil {
+		if err != nil && w.RequireCollector {
 			return err
 		}
-	} else {
-		rawEvents = false
 	}
-	start, err := s.request("thread/start", map[string]any{
-		"cwd": w.Dir, "model": w.Model, "modelProvider": "factory",
-		"ephemeral": !w.PersistSession, "sandbox": "read-only", "approvalPolicy": "never",
-		"experimentalRawEvents": rawEvents,
-	})
+	rawEvents = rawEvents && reviewed != nil
+	params := map[string]any{"cwd": w.Dir, "ephemeral": w.Ephemeral, "experimentalRawEvents": rawEvents}
+	if w.Model != "" {
+		params["model"] = w.Model
+	}
+	if w.APIKey != "" {
+		params["modelProvider"] = "factory"
+	}
+	if s.sandbox != "" {
+		params["sandbox"] = s.sandbox
+	}
+	if w.MCPServers != nil {
+		params["config"] = map[string]any{"mcp_servers": w.MCPServers}
+	}
+	start, err := s.request("thread/start", params)
 	if err != nil {
 		return err
 	}
 	thread := start.Thread.ID
-	if thread == "" || start.ModelProvider != "factory" {
+	if thread == "" || (w.APIKey != "" && start.ModelProvider != "factory") {
 		return errors.New("agent: unexpected Codex thread or model provider")
 	}
-	if collector != (codexCollector{}) {
-		ids.SessionID = thread
+	out.SessionID = thread
+	if enabled {
 		list, err := s.request("hooks/list", map[string]string{"threadId": thread})
 		if err != nil {
 			return err
 		}
-		hooks, err = list.required(collector)
-		if err != nil {
-			return err
+		for _, group := range list.Data {
+			for _, h := range group.Hooks {
+				if h.PluginID != "" && h.Enabled && !slices.Contains(out.Plugins, h.PluginID) {
+					out.Plugins = append(out.Plugins, h.PluginID)
+				}
+			}
 		}
-		for event, h := range hooks {
-			if reviewed[event] != h {
-				return errors.New("agent: Codex hook changed during startup")
+		hooks, err = list.required(collector)
+		if err != nil || !maps.Equal(reviewed, hooks) {
+			if w.RequireCollector {
+				return errors.New("agent: Codex hooks unavailable or changed during startup")
+			}
+			hooks = nil
+		}
+		if hooks != nil {
+			ids.InstallID = collector.installation(hooks)
+			if w.RequireCollector && ids.InstallID == "" {
+				return errors.New("agent: missing Codex collector installation")
 			}
 		}
 	}
@@ -269,12 +165,13 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	}
 	completed := map[string]bool{}
 	var responses codexResponses
+	var messages []string
 	for {
 		var f frame
 		if len(s.early) > 0 {
 			f = s.early[0]
 			s.early = s.early[1:]
-		} else if _, err := s.read(&f); err != nil {
+		} else if _, err := s.next(&f); err != nil {
 			return err
 		}
 		if f.ID != nil {
@@ -288,11 +185,15 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		case "hook/completed":
 			r := p.Run
 			h, ok := hooks[r.EventName]
-			if !ok || p.TurnID != turn || r.Source != h.Source || h.SourcePath != r.SourcePath || r.DisplayOrder != h.DisplayOrder {
+			if !ok || (p.TurnID != turn && !(p.TurnID == "" && r.EventName == "sessionStart")) || r.Source != h.Source || h.SourcePath != r.SourcePath || r.DisplayOrder != h.DisplayOrder {
 				continue
 			}
 			if r.Status != "completed" || (r.HandlerType != "" && r.HandlerType != "command") || r.ExecutionMode == "async" {
-				return errors.New("agent: Codex collector hook failed")
+				if w.RequireCollector {
+					return errors.New("agent: Codex collector hook failed")
+				}
+				hooks = nil
+				continue
 			}
 			completed[r.EventName] = true
 		case "rawResponse/completed":
@@ -302,6 +203,10 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		case "thread/tokenUsage/updated":
 			if rawEvents && p.TurnID == turn {
 				responses.checkpoint(p.TokenUsage)
+			}
+		case "item/completed":
+			if p.TurnID == turn && p.Item.Type == "agentMessage" {
+				messages = append(messages, p.Item.Text)
 			}
 		case "turn/completed":
 			var final struct {
@@ -317,12 +222,27 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			for event := range hooks {
 				// A failed turn may not invoke Stop. Keep any native response IDs.
 				if !completed[event] && (event != "stop" || final.Status == "completed") {
-					return errors.New("agent: missing Codex collector hook completion")
+					if w.RequireCollector {
+						return errors.New("agent: missing Codex collector hook completion")
+					}
+					hooks = nil
+					break
 				}
 			}
-			ids.Requests = responses.requests(thread, final.Status == "completed")
+			if hooks != nil {
+				if ids.InstallID == "" {
+					ids.InstallID = collector.installation(hooks)
+				}
+				if ids.InstallID != "" {
+					ids.NoCollector = false
+					ids.SessionID = thread
+					ids.Requests = responses.requests(thread, final.Status == "completed")
+				}
+			}
 			out.Native = slices.Clone(p.Turn)
-			var messages []string
+			if len(final.Items) > 0 {
+				messages = nil
+			}
 			for _, item := range final.Items {
 				if item.Type == "agentMessage" {
 					messages = append(messages, item.Text)

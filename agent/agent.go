@@ -1,4 +1,4 @@
-// Package agent runs one isolated Claude Code or Codex turn with an optional
+// Package agent runs one Claude Code or Codex turn with an optional
 // FancyTab collector. It never installs plugins or grants trust.
 // The job client handles factory delivery.
 package agent
@@ -14,34 +14,52 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"time"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
 )
 
-// Worker belongs to the host. Use a dedicated home, a trusted executable and
-// a provider key separate from the SDK key. Timeout defaults to 30 seconds.
+// Worker overrides the local CLI defaults for one invocation.
 type Worker struct {
 	Home, Dir, Model    string
 	APIKey              string `json:"-"`
 	BaseURL, Executable string
 	Timeout             time.Duration
-	// PersistSession allows the CLI to write a local transcript for usage
-	// collection. The caller controls retention in the dedicated worker home.
-	PersistSession bool
+	// Env names additional environment variables to inherit.
+	Env []string
+	// MCPServers supplies CLI-native server configurations. Nil keeps the CLI defaults.
+	MCPServers map[string]map[string]any `json:"-"`
+	// Ephemeral disables session persistence.
+	Ephemeral bool
+	// RequireCollector fails before prompting if the collector cannot be verified.
+	RequireCollector bool
 }
 
 // Result keeps the provider output separate from the batch. Only Batch is
 // suitable for ingestion, including when the call returns an error.
 type Result struct {
-	Text   string
-	Native json.RawMessage
-	Batch  fs.Batch
+	Text      string
+	SessionID string
+	// Plugins lists Claude plugin names or Codex plugin IDs with enabled hooks.
+	Plugins []string
+	Native  json.RawMessage
+	Batch   fs.Batch
 }
 
 func (w Worker) validate() (Worker, error) {
-	if w.Home == "" || w.Dir == "" || w.Model == "" || w.APIKey == "" {
-		return w, errors.New("agent: home, working directory, model and provider API key are required")
+	if w.Home == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return w, err
+		}
+		w.Home = home
+	}
+	for _, key := range w.Env {
+		if key == "" || strings.ContainsAny(key, "=\x00") {
+			return w, errors.New("agent: expected an environment variable name")
+		}
 	}
 	if w.BaseURL != "" {
 		u, err := url.Parse(w.BaseURL)
@@ -72,6 +90,61 @@ func (w Worker) validate() (Worker, error) {
 		w.Timeout = 30 * time.Second
 	}
 	return w, nil
+}
+
+func (w Worker) configDir(key, override, folder string) (string, error) {
+	if override == "" {
+		override = os.Getenv(key)
+	}
+	if override == "" {
+		return filepath.Join(w.Home, folder), nil
+	}
+	return filepath.Abs(override)
+}
+
+func (w Worker) environment(extra []string) []string {
+	keys := []string{"PATH", "USER", "LOGNAME", "SHELL", "TMPDIR"}
+	switch runtime.GOOS {
+	case "linux":
+		keys = append(keys, "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+	case "windows":
+		keys = append(keys, "SYSTEMROOT", "PATHEXT", "TEMP", "TMP")
+	}
+	var env []string
+	for _, key := range append(keys, w.Env...) {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	env = append(env, "HOME="+w.Home)
+	if runtime.GOOS == "windows" {
+		env = append(env, "USERPROFILE="+w.Home)
+	}
+	return append(env, extra...)
+}
+
+func installID(dir, name string) string {
+	if name == "" {
+		return ""
+	}
+	path := filepath.Join(dir, "plugins", "data", name, "install.json")
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return ""
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	var data struct {
+		ID string `json:"install_id"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, (64<<10)+1))
+	if err != nil || len(raw) > 64<<10 || json.Unmarshal(raw, &data) != nil {
+		return ""
+	}
+	return data.ID
 }
 
 type stream struct {
@@ -105,7 +178,7 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = w.Dir
-	cmd.Env = append([]string{"HOME=" + w.Home, "PATH=" + os.Getenv("PATH")}, env...)
+	cmd.Env = w.environment(env)
 	input, err := cmd.StdinPipe()
 	if err != nil {
 		return err

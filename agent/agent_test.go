@@ -73,7 +73,7 @@ func TestClaudeCollectorOnly(t *testing.T) {
 
 func TestClaudeRequiresPluginBeforePrompt(t *testing.T) {
 	s, writes := script(`{"type":"control_response","response":{"request_id":"startup","subtype":"success","response":{"plugins_applied":false}}}`)
-	if err := claudeTurn(s, staged{"example", "fixture"}, "private", &Result{}, &fs.Result{}); err == nil || strings.Contains(writes.String(), "private") {
+	if err := (claudeSession{strict: true, plugin: staged{"example", "fixture"}}).turn(s, "private", &Result{}, &fs.Result{}); err == nil || strings.Contains(writes.String(), "private") {
 		t.Fatal("negative acknowledgement must withhold the prompt")
 	}
 }
@@ -81,7 +81,7 @@ func TestClaudeRequiresPluginBeforePrompt(t *testing.T) {
 func TestClaudeMatchesTopLevelRequests(t *testing.T) {
 	s, _ := script(
 		`{"type":"control_response","response":{"request_id":"startup","subtype":"success","response":{"plugins_applied":true}}}`,
-		`{"type":"system","subtype":"init","session_id":"session","plugins":[{"name":"example","path":"fixture"}]}`,
+		`{"type":"system","subtype":"init","session_id":"session","plugins":[{"name":"fancysauce-savings","path":"fixture"}]}`,
 		`{"type":"assistant","session_id":"other","parent_tool_use_id":null,"request_id":"other"}`,
 		`{"type":"assistant","session_id":"session","parent_tool_use_id":"tool","request_id":"nested"}`,
 		`{"type":"assistant","session_id":"session","parent_tool_use_id":null,"request_id":"req-a"}`,
@@ -89,7 +89,7 @@ func TestClaudeMatchesTopLevelRequests(t *testing.T) {
 	)
 	var out Result
 	var ids fs.Result
-	if err := claudeTurn(s, staged{"example", "fixture"}, "prompt", &out, &ids); err != nil {
+	if err := (claudeSession{job: testJob(t, "install", nil)}).turn(s, "prompt", &out, &ids); err != nil {
 		t.Fatal(err)
 	}
 	if out.Text != "hello" || !json.Valid(out.Native) || ids.SessionID != "session" || !slices.Equal(ids.Requests, []fs.Request{{RequestID: "req-a"}}) {
@@ -145,7 +145,7 @@ func TestCodexTurn(t *testing.T) {
 			s, writes := script(lines...)
 			var out Result
 			var ids fs.Result
-			err := (&server{stream: s}).turn(Worker{Model: "test", Dir: root}, codexCollector{plugin: plugin}, "private", tc.name != "raw events disabled", &out, &ids)
+			err := (&server{stream: s}).turn(Worker{Model: "test", Dir: root, RequireCollector: true}, codexCollector{plugin: plugin, job: testJob(t, "install", nil)}, "private", tc.name != "raw events disabled", &out, &ids)
 			if (err != nil) != tc.reject || strings.Contains(writes.String(), "private") == tc.withhold {
 				t.Fatalf("error or prompt mismatch: %v", err)
 			}
@@ -225,7 +225,7 @@ func TestRunDeliversFailedTurns(t *testing.T) {
 	w := Worker{Home: t.TempDir(), Dir: t.TempDir(), Model: "test", APIKey: "provider", Executable: filepath.Join(t.TempDir(), "missing")}
 	var keys []string
 	for _, run := range []func(context.Context, fs.Job, fs.Step, string) (Result, error){
-		Claude{Worker: w, PluginDir: dir}.Run,
+		Claude{Worker: w, PluginDirs: []string{dir}}.Run,
 		Codex{Worker: w, PluginID: "fancysauce-savings@test"}.Run,
 	} {
 		out, err := run(t.Context(), f.Job("job"), fs.Step{Name: "build"}, "hello")
@@ -257,7 +257,7 @@ func TestRunWithoutFactoryAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := Worker{Home: t.TempDir(), Dir: t.TempDir(), Model: "test", APIKey: "provider", Executable: filepath.Join(t.TempDir(), "worker")}
+	w := Worker{Home: t.TempDir(), Dir: t.TempDir(), Model: "test", APIKey: "provider", Executable: filepath.Join(t.TempDir(), "worker"), Ephemeral: true}
 	const worker = `#!/bin/sh
 set -eu
 if env | grep -Eq '^(FANCYSAUCE_FACTORY_|SOUS_RUN_ID=|SOUS_LAUNCH_ID=)'; then exit 1; fi
@@ -290,7 +290,7 @@ fi
 		t.Fatal(err)
 	}
 	for _, run := range []func(context.Context, fs.Job, fs.Step, string) (Result, error){
-		Claude{Worker: w, PluginDir: "unused"}.Run,
+		Claude{Worker: w}.Run,
 		Codex{Worker: w, PluginID: "unused"}.Run,
 	} {
 		out, err := run(t.Context(), f.Job(""), fs.Step{}, "hello")
