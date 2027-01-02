@@ -173,7 +173,7 @@ a restart. You can send the end alone, including `Role: "agent"` for a crashed
 worker. Terminal statuses are `completed`, `succeeded`, `failed`, `cancelled`
 and `skipped`. The job and step supply identities and handoff links. Replaying
 the same input produces identical records. Each client remembers the latest
-4,096 finished attempts across agent runs and observations. Only `Observe`
+4,096 finished attempts across agent runs and observations. `Observe`
 returns `ErrObservationConflict` for a different end. When a watchdog ends an
 active agent attempt on the same client, the SDK saves that end and stops
 reporting the attempt, even if the agent continues to run. A
@@ -185,6 +185,28 @@ as the agent's own end. After a restart or cache eviction the receiver can
 then report a conflict through receipts and flush errors. Without a launch ID,
 observed ends use a deterministic job, step and attempt key. They can conflict
 with each other across processes, but cannot identify an earlier agent end.
+
+### Report a verdict after completion
+
+`completed` means the worker finished. After checking its answer, you can
+report one verdict for the same attempt with `Outcome`.
+
+```go
+status := "succeeded"
+if !checksPassed {
+    status = "failed"
+}
+_, err := job.Outcome(ctx, step, fancysauce.Observation{Status: status})
+```
+
+The verdict can also be `cancelled`. Omit `EndedAt` to keep the completion
+time, or supply a later time to include the checks. The client reuses the
+start, role and links. After a restart or cache eviction, supply the original
+`Role` and `StartedAt` with the same step. For an exact retry, reuse the
+returned observation, including any session links. The client returns
+`ErrObservationConflict` for a different verdict or a verdict on a step
+it knows ended in any other state. `Outcome` uses a separate event key.
+Keep using `Observe` to end a running step.
 
 ### Delivery and recovery
 

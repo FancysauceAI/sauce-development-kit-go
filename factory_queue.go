@@ -54,7 +54,7 @@ func (q *factoryQueue) init(c *Client, send requestFunc, endpoint, dir string) {
 }
 
 // The caller owns the returned batch, including its nested links.
-func (q *factoryQueue) enqueue(b Batch, progress bool, open string) {
+func (q *factoryQueue) enqueue(b Batch, progress bool, open string, saved chan struct{}) {
 	b.Events = slices.Clone(b.Events)
 	for i := range b.Events {
 		b.Events[i].Observation.Links = slices.Clone(b.Events[i].Observation.Links)
@@ -68,7 +68,12 @@ func (q *factoryQueue) enqueue(b Batch, progress bool, open string) {
 		if open != "" {
 			run.file = finalPath(open)
 		}
-		if err := q.save(run); err != nil {
+		err := q.save(run)
+		// Release a concurrent outcome before invoking any warning callbacks.
+		if saved != nil {
+			close(saved)
+		}
+		if err != nil {
 			run.file = ""
 			q.fail(err)
 		}

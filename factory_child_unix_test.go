@@ -99,11 +99,25 @@ func TestOutboxChild(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				pause()
+				if mode != "completed" && mode != "outcome" {
+					pause()
+				}
 				return Result{}, nil
 			})
 			if err != nil {
 				t.Fatal(err)
+			}
+		}
+		if mode == "completed" || mode == "outcome" {
+			if err := c.ForceFlush(ctx); err != nil {
+				t.Fatal(err)
+			}
+			pause()
+			if mode == "outcome" {
+				if _, err := job.Outcome(ctx, step, Observation{Status: "failed"}); err != nil {
+					t.Fatal(err)
+				}
+				pause()
 			}
 		}
 	}

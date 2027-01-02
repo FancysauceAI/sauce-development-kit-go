@@ -24,8 +24,9 @@ import (
 )
 
 type stepChild struct {
-	cmd   *exec.Cmd
-	input io.WriteCloser
+	cmd    *exec.Cmd
+	input  io.WriteCloser
+	output io.Reader
 }
 
 func startChild(t *testing.T, cfg fs.Config, mode string) stepChild {
@@ -50,11 +51,17 @@ func startChild(t *testing.T, cfg fs.Config, mode string) stepChild {
 			_ = cmd.Wait()
 		}
 	})
+	child := stepChild{cmd, input, output}
+	child.ready(t)
+	return child
+}
+
+func (c stepChild) ready(t *testing.T) {
+	t.Helper()
 	var ready [1]byte
-	if _, err := io.ReadFull(output, ready[:]); err != nil || ready[0] != '!' {
-		t.Fatal("child did not reach barrier", mode, err)
+	if _, err := io.ReadFull(c.output, ready[:]); err != nil || ready[0] != '!' {
+		t.Fatal("child did not reach barrier", err)
 	}
-	return stepChild{cmd, input}
 }
 
 func (c stepChild) kill(t *testing.T) {
@@ -370,4 +377,53 @@ func TestFinalInMemoryWhenDiskFails(t *testing.T) {
 	_ = c.Shutdown(t.Context())
 	recoverSteps(t, cfg)
 	r.check(t, "disk", "completed")
+}
+
+func TestOutcomeRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		mode, status string
+		count        int
+	}{
+		{"dead", "cancelled", 3},
+		{"completed", "completed", 3},
+		{"outcome", "failed", 4},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			var r outcomeReceiver
+			cfg := fs.Config{Endpoint: r.endpoint(t), FactoryOutbox: t.TempDir()}
+			child := startChild(t, cfg, tc.mode)
+			if tc.mode == "outcome" {
+				r.offline.Store(true)
+				child.resume(t)
+				child.ready(t)
+			}
+			child.kill(t)
+			r.offline.Store(false)
+			c, f := deliveryClient(t, cfg)
+			if tc.mode != "completed" {
+				job := f.Job(tc.mode)
+				if _, err := job.Outcome(t.Context(), fs.Step{Name: "build"}, fs.Observation{Status: "succeeded"}); !errors.Is(err, fs.ErrObservationConflict) {
+					t.Fatal("forgot final status", err)
+				}
+			}
+			if err := c.Shutdown(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			merged := r.check(t, tc.status, tc.count)
+			if tc.mode == "outcome" {
+				// Reproduce the child's verdict from a fresh client after the
+				// outbox has drained, including its saved session link.
+				next, f := deliveryClient(t, cfg)
+				step := fs.Step{Name: "build", Handoff: &fs.Handoff{Host: "origin", IntegrationID: "upstream", ExecutionID: "task"}}
+				merged.EndedAt = time.Time{}
+				if _, err := f.Job(tc.mode).Outcome(t.Context(), step, merged); err != nil {
+					t.Fatal(err)
+				}
+				if err := next.Shutdown(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				r.check(t, tc.status, tc.count+1)
+			}
+		})
+	}
 }

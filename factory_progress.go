@@ -42,19 +42,21 @@ func (p *stepProgress) event(kind string, obs Observation) Event {
 
 func (p *stepProgress) record(r Result, final *Observation) error {
 	var delta Batch
+	var saved chan struct{}
 	if !r.NoCollector {
 		p.identities(&delta, r, final == nil)
 	}
 	if final != nil {
 		end := p.event("finish", p.linked(*final))
 		q := &p.job.factory.client.factory
-		if _, err := q.rememberEnd(end); err != nil {
+		var err error
+		if _, saved, err = q.rememberEnd(end); err != nil {
 			return err
 		}
 		delta.Events = append(delta.Events, end)
 	}
 	if len(delta.Events)+len(delta.Evidence) > 0 {
-		p.queue(delta, final == nil)
+		p.queue(delta, final == nil, saved)
 	}
 	return nil
 }
@@ -97,7 +99,7 @@ func (p *stepProgress) linked(obs Observation) Observation {
 	return obs
 }
 
-func (p *stepProgress) queue(delta Batch, progress bool) {
+func (p *stepProgress) queue(delta Batch, progress bool, saved chan struct{}) {
 	p.batch.Events = append(p.batch.Events, delta.Events...)
 	p.batch.Evidence = append(p.batch.Evidence, delta.Evidence...)
 	open := p.open
@@ -105,5 +107,5 @@ func (p *stepProgress) queue(delta Batch, progress bool) {
 		p.track()
 		open = ""
 	}
-	p.job.factory.client.factory.enqueue(delta, progress, open)
+	p.job.factory.client.factory.enqueue(delta, progress, open, saved)
 }

@@ -1,15 +1,16 @@
 package fancysauce
 
 import (
+	"bytes"
 	"container/list"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 )
 
-// ErrObservationConflict signals two different terminal observations of an attempt.
+// ErrObservationConflict signals conflicting ends or outcomes for one attempt.
 var ErrObservationConflict = errors.New("fancysauce: conflicting step outcomes")
 
 // Observe queues one externally timed event. Supply Role, Status, StartedAt
@@ -61,8 +62,10 @@ func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, err
 		defer q.endStep()
 	}
 	var open string
+	var saved chan struct{}
 	if phase == "finish" {
-		p, err := q.rememberEnd(event)
+		var p *stepProgress
+		p, saved, err = q.rememberEnd(event)
 		if err != nil {
 			return Batch{}, err
 		}
@@ -78,7 +81,7 @@ func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, err
 		return Batch{}, err
 	}
 	batch := Batch{Events: []Event{event}}
-	q.enqueue(batch, false, open)
+	q.enqueue(batch, false, open, saved)
 	return batch, nil
 }
 
@@ -91,8 +94,9 @@ func observationKey(scope Scope, obs Observation, phase string) string {
 const factoryEndLimit = 4096
 
 type factoryEnd struct {
-	id     string
-	digest [sha256.Size]byte
+	id              string
+	finish, outcome *Observation
+	saved           chan struct{} // Closed once the completion has been written to the outbox.
 }
 
 // Register the agent under the same lock that elects the first end.
@@ -116,39 +120,79 @@ func (q *factoryQueue) unregister(id string) {
 	q.mu.Unlock()
 }
 
-func (q *factoryQueue) rememberEnd(e Event) (*stepProgress, error) {
-	data, err := json.Marshal(e.Observation)
-	if err != nil {
-		return nil, err
-	}
-	end := factoryEnd{observationKey(e.Scope, e.Observation, "finish"), sha256.Sum256(data)}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if old := q.ends[end.id]; old != nil {
-		if old.Value.(factoryEnd).digest != end.digest {
-			return nil, ErrObservationConflict
-		}
-		return nil, nil
+// Called with q.mu held. Both records share one slot and eviction lifetime.
+func (q *factoryQueue) endFor(id string) *factoryEnd {
+	if entry := q.ends[id]; entry != nil {
+		return entry.Value.(*factoryEnd)
 	}
 	if q.ends == nil {
 		q.ends = make(map[string]*list.Element)
 	}
 	if len(q.ends) == factoryEndLimit {
-		first := q.endOrder.Remove(q.endOrder.Front()).(factoryEnd)
+		first := q.endOrder.Remove(q.endOrder.Front()).(*factoryEnd)
 		delete(q.ends, first.id)
 	}
-	q.ends[end.id] = q.endOrder.PushBack(end)
-	return q.attempts[end.id], nil
+	end := &factoryEnd{id: id}
+	q.ends[id] = q.endOrder.PushBack(end)
+	return end
 }
 
-// Called with q.mu held. An old rejection must not clear a newer correction.
+func snapshot(o Observation) *Observation {
+	o.Links = slices.Clone(o.Links)
+	return &o
+}
+
+func matchesObservation(old *Observation, data []byte) bool {
+	previous, err := json.Marshal(old)
+	return err == nil && bytes.Equal(previous, data)
+}
+
+func (q *factoryQueue) rememberEnd(e Event) (*stepProgress, chan struct{}, error) {
+	data, err := json.Marshal(e.Observation)
+	if err != nil {
+		return nil, nil, err
+	}
+	id := observationKey(e.Scope, e.Observation, "finish")
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	end := q.endFor(id)
+	if end.finish != nil {
+		if !matchesObservation(end.finish, data) {
+			return nil, nil, ErrObservationConflict
+		}
+		return nil, nil, nil
+	}
+	if end.outcome != nil && e.Observation.Status != "completed" {
+		return nil, nil, ErrObservationConflict
+	}
+	// A correction gets its own write barrier even when an accepted
+	// outcome kept the attempt in the cache after a rejected finish.
+	var saved chan struct{}
+	p := q.attempts[id]
+	if p != nil && q.owner != nil && e.Observation.Status == "completed" {
+		saved = make(chan struct{})
+	}
+	end.finish, end.saved = snapshot(e.Observation), saved
+	return p, saved, nil
+}
+
+// Called with q.mu held. An old rejection must not clear a newer correction
+// or remove the other record for this attempt.
 func (q *factoryQueue) forgetEnd(e Event) {
 	id := observationKey(e.Scope, e.Observation, "finish")
 	if entry := q.ends[id]; entry != nil {
+		end := entry.Value.(*factoryEnd)
+		record := &end.finish
+		if e.EventKey == observationKey(e.Scope, e.Observation, "outcome") {
+			record = &end.outcome
+		}
 		data, err := json.Marshal(e.Observation)
-		if err == nil && entry.Value.(factoryEnd).digest == sha256.Sum256(data) {
-			q.endOrder.Remove(entry)
-			delete(q.ends, id)
+		if err == nil && matchesObservation(*record, data) {
+			*record = nil
+			if end.finish == nil && end.outcome == nil {
+				q.endOrder.Remove(entry)
+				delete(q.ends, id)
+			}
 		}
 	}
 }

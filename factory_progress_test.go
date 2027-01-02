@@ -33,8 +33,18 @@ func joinStep(t *testing.T, events []fs.Event) fs.Observation {
 		if v.EndedAt.After(o.EndedAt) {
 			o.EndedAt = v.EndedAt
 		}
-		if v.Status != "running" {
-			o.Status = v.Status
+		switch v.Status {
+		case "running":
+		case "completed":
+			if o.Status == "running" {
+				o.Status = v.Status
+			}
+		default:
+			if o.Status != "running" && o.Status != "completed" && o.Status != v.Status {
+				o.Status = "unknown"
+			} else {
+				o.Status = v.Status
+			}
 		}
 		for _, l := range v.Links {
 			if !slices.Contains(o.Links, l) {

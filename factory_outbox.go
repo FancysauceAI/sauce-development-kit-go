@@ -99,7 +99,7 @@ func (q *factoryQueue) restoreBatch(path string) {
 		path = dst
 	}
 	if f.Recovered && len(f.Batch.Events) == 1 {
-		_, _ = q.rememberEnd(f.Batch.Events[0])
+		_, _, _ = q.rememberEnd(f.Batch.Events[0])
 	}
 	run := &queuedRun{Batch: f.Batch, file: path, recovered: f.Recovered}
 	q.mu.Lock()
@@ -107,6 +107,15 @@ func (q *factoryQueue) restoreBatch(path string) {
 	if q.client.closed.Load() {
 		return
 	} // The claimed file stays for the next owner.
+	// The completion may already have been delivered before the crash.
+	for _, e := range f.Batch.Events {
+		if e.EventKey == observationKey(e.Scope, e.Observation, "outcome") {
+			end := q.endFor(observationKey(e.Scope, e.Observation, "finish"))
+			if end.outcome == nil {
+				end.outcome = snapshot(e.Observation)
+			}
+		}
+	}
 	if q.scanTimer == nil {
 		q.append(run) // Finish the initial scan before starting delivery.
 	} else {

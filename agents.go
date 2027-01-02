@@ -196,7 +196,7 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		return Batch{}, err
 	}
 	defer q.unregister(id)
-	p.queue(start, false)
+	p.queue(start, false, nil)
 	p.mu.Unlock()
 	result, err := invoke(context.WithValue(ctx, progressKey{}, p), env)
 	obs.EndedAt = time.Now().UTC()
