@@ -8,11 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -23,6 +21,8 @@ import (
 
 // Worker overrides the local CLI defaults for one invocation.
 type Worker struct {
+	// Start replaces local process creation, including Claude plugin discovery.
+	Start               func(context.Context, Command) (Process, error) `json:"-"`
 	Home, Dir, Model    string
 	APIKey              string `json:"-"`
 	BaseURL, Executable string
@@ -43,6 +43,8 @@ type Worker struct {
 type Result struct {
 	Text      string
 	SessionID string
+	InstallID string
+	Requests  []fs.Request
 	// Plugins lists Claude plugin names or Codex plugin IDs with enabled hooks.
 	Plugins []string
 	Native  json.RawMessage
@@ -158,41 +160,5 @@ func (s stream) read(dst any) (json.RawMessage, error) {
 	return raw, nil
 }
 
-func (w Worker) execute(ctx context.Context, binary string, args, env []string, run func(stream) error) error {
-	if w.Executable != "" {
-		binary = w.Executable
-	}
-	cmd := exec.CommandContext(ctx, binary, args...)
-	prepareProcess(cmd)
-	cmd.Dir = w.Dir
-	cmd.Env = w.environment(env)
-	input, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	output, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	defer output.Close()
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("agent: start worker: %w", err)
-	}
-	stop := context.AfterFunc(ctx, func() { input.Close(); output.Close() })
-	lines := bufio.NewScanner(output)
-	lines.Buffer(make([]byte, 64<<10), maxFrame)
-	err = run(stream{ctx, input, lines})
-	stop()
-	input.Close()
-	if err != nil || ctx.Err() != nil {
-		_ = stopGroup(cmd)
-	} else {
-		_ = cmd.Process.Kill()
-	}
-	_ = cmd.Wait()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
-}
+// A zero job still collects usage, without joining an enclosing factory step.
+func collecting(job fs.Job) bool { return job == (fs.Job{}) || job.FactoryAttributionEnabled() }

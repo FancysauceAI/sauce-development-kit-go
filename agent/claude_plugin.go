@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -176,27 +175,29 @@ func (c claudeSession) collector(plugins []claudePlugin) claudePlugin {
 // Only an explicitly requested local collector needs a preflight. Avoid
 // shadowing an installed collector with a second, inline installation.
 func (a Claude) installed(ctx context.Context, env []string) (bool, error) {
-	binary := a.Executable
-	if binary == "" {
-		binary = "claude"
-	}
 	args := []string{"plugin", "list", "--json"}
 	if a.SettingSources != nil {
 		args = append([]string{"--setting-sources", strings.Join(a.SettingSources, ",")}, args...)
-	}
-	cmd := exec.CommandContext(ctx, binary, args...)
-	prepareProcess(cmd)
-	cmd.Cancel = func() error { return stopGroup(cmd) }
-	cmd.Dir, cmd.Env = a.Dir, a.environment(env)
-	data, err := cmd.Output()
-	if err != nil {
-		return false, err
 	}
 	var plugins []struct {
 		ID      string
 		Enabled bool
 	}
-	if err := json.Unmarshal(data, &plugins); err != nil {
+	err := a.execute(ctx, "claude", args, env, func(s stream) error {
+		// The plugin list may span several lines.
+		var data []byte
+		for s.lines.Scan() {
+			data = append(data, s.lines.Bytes()...)
+			if len(data) > maxFrame {
+				return errors.New("agent: excessive plugin list")
+			}
+			if json.Valid(data) {
+				return json.Unmarshal(data, &plugins)
+			}
+		}
+		return errors.New("agent: incomplete plugin list")
+	})
+	if err != nil {
 		return false, err
 	}
 	for _, p := range plugins {

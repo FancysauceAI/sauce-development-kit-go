@@ -133,7 +133,7 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	if err := ctx.Err(); err != nil {
 		return Batch{}, err
 	}
-	if j.factory == nil || j.factory.client == nil || j.factory.client.closed.Load() || (j.expired != nil && j.expired.Load()) {
+	if j != (Job{}) && !j.open() {
 		return Batch{}, errClosed
 	}
 	if invoke == nil {
@@ -146,39 +146,18 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		_, err := invoke(ctx, nil)
 		return Batch{}, err
 	}
-	if step.Visit == 0 {
-		step.Visit = 1
+	obs, err := j.observation(step)
+	if err != nil {
+		return Batch{}, err
 	}
-	if step.Attempt == 0 {
-		step.Attempt = 1
-	}
+	obs.Role = "agent"
 	if step.LaunchID == "" {
 		step.LaunchID = rand.Text()
 	}
-	if !refID.MatchString(j.id) || !refID.MatchString(step.Name) || !refID.MatchString(step.LaunchID) ||
-		step.Visit < 1 || int64(step.Visit) > 1<<53-1 || step.Attempt < 1 || int64(step.Attempt) > 1<<53-1 {
-		return Batch{}, errors.New("fancysauce: invalid job, step, attempt or launch")
-	}
-	stepID := step.Name + "/" + strconv.Itoa(step.Visit)
-	if step.ParentStepID != "" && (!validID(step.ParentStepID) || step.ParentStepID == stepID) {
-		return Batch{}, errors.New("fancysauce: invalid parent step")
-	}
 	scope := j.factory.scope
-	obs := Observation{
-		JobID: j.id, StepID: stepID, ParentStepID: step.ParentStepID,
-		Attempt: step.Attempt, Role: "agent",
-	}
-	if h := step.Handoff; h != nil {
-		host := deliveryHost(h.Host)
-		if !validID(h.IntegrationID) || strings.TrimSpace(h.Host) == "" || !validID(h.ExecutionID) ||
-			(host == scope.Host && h.IntegrationID == scope.IntegrationID && h.ExecutionID == j.id) {
-			return Batch{}, errors.New("fancysauce: invalid handoff")
-		}
-		obs.Links = append(obs.Links, Link{Kind: "handoff", IntegrationID: h.IntegrationID, Host: host, ExecutionID: h.ExecutionID})
-	}
 	launch := Evidence{
 		Scope: scope, Version: 1, Kind: "launch",
-		JobID: j.id, StepID: stepID, Attempt: step.Attempt,
+		JobID: j.id, StepID: obs.StepID, Attempt: obs.Attempt,
 		LaunchID: step.LaunchID, Provider: provider,
 		EventKey: key("launch", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID),
 	}
@@ -216,4 +195,39 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		j.factory.client.factory.warn(provider + ": collector unavailable or unverified, sending the step without collector evidence")
 	}
 	return batch, err
+}
+
+func (j Job) open() bool {
+	return j.factory != nil && j.factory.client != nil && !j.factory.client.closed.Load() && (j.expired == nil || !j.expired.Load())
+}
+
+func (j Job) observation(step Step) (Observation, error) {
+	if step.Visit == 0 {
+		step.Visit = 1
+	}
+	if step.Attempt == 0 {
+		step.Attempt = 1
+	}
+	if !refID.MatchString(j.id) || !refID.MatchString(step.Name) || (step.LaunchID != "" && !refID.MatchString(step.LaunchID)) ||
+		step.Visit < 1 || int64(step.Visit) > 1<<53-1 || step.Attempt < 1 || int64(step.Attempt) > 1<<53-1 {
+		return Observation{}, errors.New("fancysauce: invalid job, step, attempt or launch")
+	}
+	stepID := step.Name + "/" + strconv.Itoa(step.Visit)
+	if step.ParentStepID != "" && (!validID(step.ParentStepID) || step.ParentStepID == stepID) {
+		return Observation{}, errors.New("fancysauce: invalid parent step")
+	}
+	scope := j.factory.scope
+	obs := Observation{
+		JobID: j.id, StepID: stepID, ParentStepID: step.ParentStepID,
+		Attempt: step.Attempt,
+	}
+	if h := step.Handoff; h != nil {
+		host := deliveryHost(h.Host)
+		if !validID(h.IntegrationID) || strings.TrimSpace(h.Host) == "" || !validID(h.ExecutionID) ||
+			(host == scope.Host && h.IntegrationID == scope.IntegrationID && h.ExecutionID == j.id) {
+			return Observation{}, errors.New("fancysauce: invalid handoff")
+		}
+		obs.Links = append(obs.Links, Link{Kind: "handoff", IntegrationID: h.IntegrationID, Host: host, ExecutionID: h.ExecutionID})
+	}
+	return obs, nil
 }

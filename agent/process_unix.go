@@ -10,7 +10,7 @@ import (
 
 func prepareProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// execute closes the pipes before stopping the group and reaping its leader.
+	// The SDK controls cancellation and signals the group itself.
 	cmd.Cancel = nil
 }
 

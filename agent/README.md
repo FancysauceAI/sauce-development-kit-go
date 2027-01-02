@@ -7,7 +7,7 @@ build, buildErr := (agent.Claude{}).Run(ctx, job, fancysauce.Step{Name: "build"}
 review, reviewErr := (agent.Codex{}).Run(ctx, job, fancysauce.Step{Name: "review"}, prompt)
 ```
 
-Import `github.com/FancysauceAI/sauce-development-kit-go/agent`. Each call starts in the current folder with the user's home, CLI login, settings, plugins, skills, MCP servers, model and tools. Use a trusted workspace. Each CLI protocol frame is limited to 64 MiB. On Unix, if a run fails or is canceled, the SDK closes stdin, signals the CLI process group and kills remaining group members after 150 ms. Detached processes can escape the group. On Windows only the direct CLI process is stopped. Tools and hooks that already have permission can run. Claude disables interactive permission prompts. The SDK declines Codex approval requests and returns empty answers to input requests so the turn can continue.
+Import `github.com/FancysauceAI/sauce-development-kit-go/agent`. Each call starts in the current folder with the user's home, CLI login, settings, plugins, skills, MCP servers, model and tools. Use a trusted workspace. Each CLI protocol frame is limited to 64 MiB. On Unix the SDK closes stdin and gives a successful CLI up to 300 ms to finish hooks. On every exit it signals the process group and kills remaining members after 150 ms. Detached processes can escape the group. On Windows only the direct CLI process is stopped. Tools and hooks that already have permission can run. Claude disables interactive permission prompts. The SDK declines Codex approval requests and returns empty answers to input requests so the turn can continue.
 
 **The process environment is filtered.** The SDK passes `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL` and `TMPDIR` when available. This preserves program lookup and the macOS keychain user. Linux also gets `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for login services. Windows gets `USERPROFILE`, `SYSTEMROOT`, `PATHEXT`, `TEMP` and `TMP`. Each CLI gets its own config directory and the SDK's runtime and factory variables. Provider keys, proxy settings and variables needed by custom tools must be supplied explicitly. Keep the SDK key in the coordinator.
 
@@ -41,6 +41,26 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Codex.DisableRawEvents` | Keep session attribution and skip raw provider response IDs. |
 
 Codex runs one app-server turn. Use `Config` for features such as the shell, web search, apps or individual plugins. These keys belong to [Codex](https://developers.openai.com/codex/config-reference/) and can change with its version. Claude receives MCP servers over stdin during initialization. Nonempty overrides require Claude Code 2.1.326 or later. Keep secrets out of command-line options.
+
+## Custom launchers and one-off tasks
+
+A zero job runs with collector discovery and no factory environment or records.
+For example, pass a sandbox launcher with the same signature as `Worker.Start`.
+
+```go
+worker := agent.Worker{Start: sandbox.Start, RequireCollector: true}
+out, err := (agent.Claude{Worker: worker}).Run(ctx, fancysauce.Job{}, fancysauce.Step{}, prompt)
+// out.SessionID, out.InstallID and out.Requests identify the collected work.
+```
+
+The launcher receives `(context.Context, agent.Command)` and returns
+`(agent.Process, error)`. Run `Program` with `Args`, exactly `Env` and `Dir`.
+Keep the environment private. Honor cancellation during startup, and clean up
+partial starts on error. Return independently closable stdin and stdout pipes.
+`Wait` must reap the leader without closing the reader. `Stop` must terminate
+the sandbox even after the leader exits. Both can run concurrently. The SDK
+also uses the launcher for Claude plugin discovery. Make staged files and
+collector data accessible at the same paths.
 
 ## Isolated workers
 

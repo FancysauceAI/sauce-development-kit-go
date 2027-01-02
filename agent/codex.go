@@ -39,7 +39,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 		return result, err
 	}
 	collector := codexCollector{job: job, home: home, plugin: a.PluginID, managed: a.ManagedHook, requireStop: !w.Ephemeral}
-	if job.FactoryAttributionEnabled() && (a.PluginID != "" || a.ManagedHook != "") && !collector.valid() {
+	if collecting(job) && (a.PluginID != "" || a.ManagedHook != "") && !collector.valid() {
 		return result, errors.New("agent: expected a collector plugin ID or an absolute managed hook path")
 	}
 	step.DeferLaunch = true
@@ -80,6 +80,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 		err := w.execute(ctx, "codex", args, env, func(s stream) error {
 			return (&server{stream: s, sandbox: a.Sandbox}).turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
 		})
+		result.InstallID, result.Requests = ids.InstallID, ids.Requests
 		return ids, err
 	})
 	return result, err
@@ -96,7 +97,7 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	if err = s.send(map[string]any{"method": "initialized", "params": struct{}{}}); err != nil {
 		return err
 	}
-	enabled := collector.job.FactoryAttributionEnabled()
+	enabled := collecting(collector.job)
 	var reviewed, hooks map[string]hook
 	if enabled {
 		list, err := s.request("hooks/list", map[string]any{"cwds": []string{w.Dir}})

@@ -19,6 +19,7 @@ type queuedRun struct {
 }
 
 type factoryQueue struct {
+	ends          sync.Map // observed terminal event key to payload digest
 	client        *Client
 	send          requestFunc
 	endpoint, dir string

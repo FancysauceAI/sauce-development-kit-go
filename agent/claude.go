@@ -90,8 +90,8 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		if w.BaseURL != "" {
 			env = append(env, "ANTHROPIC_BASE_URL="+w.BaseURL)
 		}
-		state := claudeSession{servers: w.MCPServers, job: job, config: config, strict: w.RequireCollector && job.FactoryAttributionEnabled()}
-		if job.FactoryAttributionEnabled() && pinned != "" {
+		state := claudeSession{servers: w.MCPServers, job: job, config: config, strict: w.RequireCollector && collecting(job)}
+		if collecting(job) && pinned != "" {
 			loaded, listErr := a.installed(ctx, env)
 			if listErr != nil && state.strict {
 				return fs.Result{NoCollector: true}, errors.New("agent: cannot check installed Claude plugins")
@@ -109,6 +109,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		}
 		ids := fs.Result{NoCollector: true}
 		err := w.execute(ctx, "claude", args, env, func(s stream) error { return state.turn(s, prompt, &out, &ids) })
+		out.InstallID, out.Requests = ids.InstallID, ids.Requests
 		return ids, err
 	})
 	return out, err
@@ -214,7 +215,7 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 				for _, p := range f.Plugins {
 					out.Plugins = append(out.Plugins, p.Name)
 				}
-				if c.job.FactoryAttributionEnabled() {
+				if collecting(c.job) {
 					loaded = c.collector(f.Plugins)
 					if c.strict && loaded != verified {
 						return errors.New("agent: Claude collector changed during startup")

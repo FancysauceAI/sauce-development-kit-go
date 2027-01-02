@@ -156,6 +156,27 @@ go run ./examples/agents
 
 Factory evidence includes the launch, original session and exact provider IDs when available. A session on its own cannot establish request ownership. Keep application labels outside the factory payload. Choose one writer for each execution.
 
+### Record a script or wait
+
+```go
+step := fancysauce.Step{Name: "approval"}
+obs := fancysauce.Observation{Role: "human", Status: "running", StartedAt: started}
+if _, err := job.Observe(ctx, step, obs); err != nil {
+    return err
+}
+obs.Status, obs.EndedAt = "succeeded", finished
+_, err := job.Observe(ctx, step, obs)
+```
+
+Supply the original start time and the same job, step, visit and attempt after
+a restart. You can send the end alone, including `Role: "agent"` for a crashed
+worker. Terminal statuses are `completed`, `succeeded`, `failed`, `cancelled`
+and `skipped`. The job and step supply identities and handoff links. Replaying
+the same input produces identical records. Different ends for one attempt
+return `ErrObservationConflict` on the same client. Across processes the
+receiver detects the matching key and reports conflicts through delivery
+receipts and flush errors.
+
 ### Delivery and recovery
 
 Call `fancy.ForceFlush(ctx)` to wait for records already queued, even during a step. Finish running jobs before calling `fancy.Shutdown(ctx)` on exit. Use a fresh context with a deadline so a canceled worker or a prolonged outage doesn't prevent a clean exit.
