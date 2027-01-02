@@ -30,7 +30,7 @@ type factoryQueue struct {
 	owner         *os.File
 	steps         int
 	scanTimer     *time.Timer
-	retryRemoval  []string
+	retryRemoval  map[string]string // Open record path keyed by attempt.
 	attempts      map[string]*stepProgress
 
 	mu                     sync.Mutex
@@ -68,25 +68,34 @@ func (q *factoryQueue) enqueue(b Batch, progress bool, open string, saved chan s
 		if open != "" {
 			run.file = finalPath(open)
 		}
-		err := q.save(run)
-		// Release a concurrent outcome before invoking any warning callbacks.
+		saveErr := q.save(run)
+		retireErr := removeOpen(open)
+		if retireErr != nil {
+			// Retry before storing a verdict, or at shutdown if none arrives.
+			e := b.Events[0]
+			id := observationKey(e.Scope, e.Observation, "finish")
+			q.mu.Lock()
+			if q.retryRemoval == nil {
+				q.retryRemoval = make(map[string]string)
+			}
+			q.retryRemoval[id] = open
+			q.mu.Unlock()
+		}
+		// Warn can call Outcome synchronously. Publish the result of both
+		// filesystem operations before calling any user code.
 		if saved != nil {
 			close(saved)
 		}
-		if err != nil {
+		if saveErr != nil {
 			run.file = ""
-			q.fail(err)
+			q.fail(saveErr)
 		}
-		if !q.retire(open) {
+		if retireErr != nil {
+			q.fail(retireErr)
 			if run.file != "" {
 				// Recovery will see the saved end before removing the open record.
 				return
 			}
-			// Both writes failed. Send from memory and retry removal before
-			// releasing the lock in case the filesystem becomes writable again.
-			q.mu.Lock()
-			q.retryRemoval = append(q.retryRemoval, open)
-			q.mu.Unlock()
 		}
 	}
 

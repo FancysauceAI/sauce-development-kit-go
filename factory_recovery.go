@@ -111,14 +111,19 @@ func (p *stepProgress) track() {
 	p.open = path
 }
 
-func (q *factoryQueue) retire(open string) bool {
+func removeOpen(open string) error {
 	if open != "" {
 		if err := os.Remove(open); err != nil && !errors.Is(err, os.ErrNotExist) {
-			q.fail(errors.New("fancysauce: cannot retire factory open step"))
-			return false
+			return errors.New("fancysauce: cannot retire factory open step")
 		}
 	}
-	return true
+	return nil
+}
+
+func (q *factoryQueue) retire(open string) {
+	if err := removeOpen(open); err != nil {
+		q.fail(err)
+	}
 }
 
 func finalPath(open string) string {

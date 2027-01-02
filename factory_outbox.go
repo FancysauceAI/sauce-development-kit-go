@@ -99,7 +99,14 @@ func (q *factoryQueue) restoreBatch(path string) {
 		path = dst
 	}
 	if f.Recovered && len(f.Batch.Events) == 1 {
-		_, _, _ = q.rememberEnd(f.Batch.Events[0])
+		if _, _, err := q.rememberEnd(f.Batch.Events[0]); errors.Is(err, ErrObservationConflict) {
+			// The replacement already knows a verdict or another final end.
+			// Discard the synthetic cancellation so it cannot replay later.
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				q.fail(errors.New("fancysauce: cannot remove conflicting recovered end"))
+			}
+			return
+		}
 	}
 	run := &queuedRun{Batch: f.Batch, file: path, recovered: f.Recovered}
 	q.mu.Lock()

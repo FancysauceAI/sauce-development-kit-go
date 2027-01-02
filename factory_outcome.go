@@ -42,7 +42,7 @@ func (j Job) Outcome(ctx context.Context, step Step, in Observation) (Batch, err
 	scope := j.factory.scope
 	id := observationKey(scope, obs, "finish")
 	obs.Status, obs.EndedAt = in.Status, in.EndedAt.UTC()
-	if err := q.rememberOutcome(id, obs); err != nil {
+	if err := q.rememberOutcome(ctx, id, obs); err != nil {
 		return Batch{}, err
 	}
 	event := Event{Scope: scope, Version: 2, Observation: obs, EventKey: observationKey(scope, obs, "outcome")}
@@ -52,22 +52,48 @@ func (j Job) Outcome(ctx context.Context, step Step, in Observation) (Batch, err
 	return batch, nil
 }
 
-func (q *factoryQueue) rememberOutcome(id string, obs Observation) error {
+func (q *factoryQueue) rememberOutcome(ctx context.Context, id string, obs Observation) error {
 	data, err := json.Marshal(obs)
 	if err != nil {
 		return err
 	}
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	// A crash must not leave a durable verdict alongside an open step
-	// that recovery would cancel. Wait only for the completion write.
-	if entry := q.ends[id]; entry != nil {
-		if saved := entry.Value.(*factoryEnd).saved; saved != nil {
-			q.mu.Unlock()
-			<-saved
-			q.mu.Lock()
+	// that recovery would cancel. Never wait or touch disk under q.mu.
+	for {
+		if entry := q.ends[id]; entry != nil {
+			end := entry.Value.(*factoryEnd)
+			if saved := end.saved; saved != nil {
+				q.mu.Unlock()
+				select {
+				case <-ctx.Done():
+				case <-saved:
+				}
+				q.mu.Lock()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if end.saved == saved {
+					end.saved = nil
+				}
+				continue
+			}
+		}
+		open := q.retryRemoval[id]
+		if open == "" {
+			break
+		}
+		q.mu.Unlock()
+		err := removeOpen(open)
+		q.mu.Lock()
+		if err != nil {
+			return err
+		}
+		if q.retryRemoval[id] == open {
+			delete(q.retryRemoval, id)
 		}
 	}
-	defer q.mu.Unlock()
 	if entry := q.ends[id]; entry != nil {
 		end := entry.Value.(*factoryEnd)
 		if finish := end.finish; finish != nil {

@@ -96,7 +96,7 @@ const factoryEndLimit = 4096
 type factoryEnd struct {
 	id              string
 	finish, outcome *Observation
-	saved           chan struct{} // Closed once the completion has been written to the outbox.
+	saved           chan struct{} // Closed after attempting to save the completion and retire the open record.
 }
 
 // Register the agent under the same lock that elects the first end.
