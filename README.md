@@ -248,7 +248,8 @@ wins. The step ends with the program, even if the agent survives briefly,
 because the program can no longer read the result.
 
 Open records contain the endpoint, launch ID, start event and activity time.
-They are updated with progress and removed after the final batch is saved.
+They are updated with progress and every 15 seconds, and removed after the
+final batch is saved. So a recovered step ends within 15 seconds of the crash.
 `Shutdown` retains the lock while an agent step is running. Empty directories
 are removed when the lock is released. Pending batches stay for replay.
 

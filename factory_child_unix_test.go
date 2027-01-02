@@ -4,6 +4,8 @@ package fancysauce
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -202,4 +204,58 @@ func TestShutdownDuringScan(t *testing.T) {
 	if _, err := os.Stat(q.owner.Name()); !os.IsNotExist(err) {
 		t.Fatal("did not release owner after scan", err)
 	}
+}
+
+func TestScanRefreshesOpenSteps(t *testing.T) {
+	c, err := Init(Config{APIKey: "fs_test", Name: "scheduler", Endpoint: "http://127.0.0.1", FactoryOutbox: t.TempDir(), Warn: func(string) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, step := f.Job("job"), Step{Name: "build"}
+	_, err = job.Codex(t.Context(), step, func(ctx context.Context, _ []string) (Result, error) {
+		ReportProgress(ctx, Result{SessionID: "thread"})
+		p := ctx.Value(progressKey{}).(*stepProgress)
+		saved := func() openStep {
+			data, err := os.ReadFile(p.open)
+			var open openStep
+			if err != nil || json.Unmarshal(data, &open) != nil {
+				t.Fatal("unreadable open step", err)
+			}
+			return open
+		}
+		before := saved()
+		// A delivery that a rejected key paused must not stop the refresh.
+		c.factory.mu.Lock()
+		paused := c.factory.paused
+		c.factory.paused = errors.New("paused")
+		c.factory.mu.Unlock()
+		c.factory.rescan()
+		c.factory.mu.Lock()
+		c.factory.paused = paused
+		c.factory.mu.Unlock()
+		after := saved()
+		if !after.Activity.After(before.Activity) || after.Start.Observation.SessionID != "thread" {
+			t.Fatal("scan did not refresh the running step", before, after)
+		}
+		obs := p.start.Observation
+		obs.Status, obs.EndedAt = "failed", time.Now().UTC()
+		if _, err := job.Observe(ctx, step, obs); err != nil {
+			t.Fatal(err)
+		}
+		c.factory.rescan()
+		if _, err := os.Stat(p.open); !os.IsNotExist(err) {
+			t.Fatal("scan reopened an ended step", err)
+		}
+		return Result{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_ = c.Shutdown(ctx)
 }

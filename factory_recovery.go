@@ -3,8 +3,10 @@ package fancysauce
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -28,18 +30,25 @@ const scanInterval = 15 * time.Second
 // Count the scan as a user of our directory until all renames are finished.
 func (q *factoryQueue) rescan() {
 	q.mu.Lock()
-	if q.client.closed.Load() || q.paused != nil {
+	if q.client.closed.Load() {
 		q.mu.Unlock()
 		return
 	}
 	q.steps++
+	paused := q.paused != nil
+	running := slices.Collect(maps.Values(q.attempts))
 	q.mu.Unlock()
 	defer q.endStep()
 
-	q.scanOutbox(false)
+	for _, p := range running {
+		p.refresh()
+	}
+	if !paused {
+		q.scanOutbox(false)
+	}
 
 	q.mu.Lock()
-	if !q.client.closed.Load() && q.paused == nil {
+	if !q.client.closed.Load() {
 		q.scanTimer.Reset(scanInterval)
 	}
 	q.mu.Unlock()
@@ -108,6 +117,17 @@ func (p *stepProgress) track() {
 		return
 	}
 	p.open = path
+}
+
+// A recovered step ends at its last saved activity, and an agent can work
+// for a long time after it reported its session. The record of the last
+// refresh stays valid if a write fails.
+func (p *stepProgress) refresh() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.done && p.open != "" {
+		_ = writeOutbox(p.open, openStep{p.q.endpoint, p.start, p.launchID, time.Now().UTC()})
+	}
 }
 
 func removeOpen(open string) error {
