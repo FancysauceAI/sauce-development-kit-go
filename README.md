@@ -199,14 +199,14 @@ if !checksPassed {
 _, err := job.Outcome(ctx, step, fancysauce.Observation{Status: status})
 ```
 
-The verdict can also be `cancelled`. Omit `EndedAt` to keep the completion
-time, or supply a later time to include the checks. The client reuses the
-start, role and links. After a restart or cache eviction, supply the original
-`Role` and `StartedAt` with the same step. For an exact retry, reuse the
-returned observation, including any session links. The client returns
-`ErrObservationConflict` for a different verdict or a verdict on a step
-it knows ended in any other state. `Outcome` uses a separate event key.
-Keep using `Observe` to end a running step.
+The verdict can also be `cancelled`. Omit `EndedAt` to keep the worker's
+completion time, or supply a later time to include the checks. To retry
+after a restart, use the same step (including its parent and handoff),
+status and optional end time. `Outcome` ignores `Role`, `StartedAt` and
+`Links` on the observation. The receiver merges these from the worker's
+events. A different verdict or a verdict after a known failure, cancellation
+or skip returns `ErrObservationConflict`. Keep using `Observe` to end a
+running step.
 
 ### Delivery and recovery
 

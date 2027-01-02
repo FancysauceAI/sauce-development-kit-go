@@ -1,6 +1,7 @@
 package fancysauce_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -92,14 +93,13 @@ func TestOutcome(t *testing.T) {
 				want.EndedAt = in.EndedAt
 			}
 			want.Status = status
-			short := fs.Step{Name: "build", Visit: 2, Attempt: 3}
-			first, err := job.Outcome(t.Context(), short, in)
+			first, err := job.Outcome(t.Context(), step, in)
 			if err != nil || len(first.Events) != 1 || len(first.Evidence) != 0 || first.Events[0].EventKey == end.EventKey {
 				t.Fatal("missing independent outcome", first, err)
 			}
 			repeat, err := job.Outcome(t.Context(), step, in)
-			if err != nil || !reflect.DeepEqual(first, repeat) || !slices.Equal(first.Events[0].Observation.Links, want.Links) {
-				t.Fatal("changed outcome", repeat, err)
+			if err != nil || !reflect.DeepEqual(first, repeat) || !slices.Equal(first.Events[0].Observation.Links, want.Links[:1]) {
+				t.Fatal("changed outcome or included session", repeat, err)
 			}
 			repeat.Events[0].Observation.Links[0].Host = "mutated"
 			if err := c.Shutdown(t.Context()); err != nil {
@@ -111,10 +111,14 @@ func TestOutcome(t *testing.T) {
 
 			next, f := deliveryClient(t, cfg)
 			step.LaunchID = ""
-			in.StartedAt, in.Role, in.Links = want.StartedAt, want.Role, want.Links
 			replay, err := f.Job("job").Outcome(t.Context(), step, in)
 			if err != nil || !reflect.DeepEqual(first, replay) {
 				t.Fatal("restart changed outcome", replay, err)
+			}
+			data, err := json.Marshal(first.Events[0].Observation)
+			if err != nil || bytes.Contains(data, []byte(`"role"`)) || bytes.Contains(data, []byte(`"startedAt"`)) ||
+				bytes.Contains(data, []byte(`"endedAt"`)) == in.EndedAt.IsZero() || bytes.Contains(data, []byte("0001-01-01")) {
+				t.Fatal("unexpected outcome fields", string(data), err)
 			}
 			if err := next.Shutdown(t.Context()); err != nil {
 				t.Fatal(err)
@@ -237,7 +241,6 @@ func TestOutcomeObservedStep(t *testing.T) {
 	}
 	for _, bad := range []fs.Observation{
 		{Status: "skipped"}, {Status: "completed"}, {Status: "running"},
-		{Status: "failed", Role: "agent"}, {Status: "failed", StartedAt: start.Add(time.Second)},
 		{Status: "failed", EndedAt: start.Add(-time.Second)},
 	} {
 		if _, err := job.Outcome(t.Context(), step, bad); err == nil {
@@ -252,16 +255,9 @@ func TestOutcomeObservedStep(t *testing.T) {
 		t.Fatal(err)
 	}
 	next, f := deliveryClient(t, cfg)
-	in := fs.Observation{Status: "succeeded", Role: "human"}
-	if _, err := f.Job("job").Outcome(t.Context(), step, in); err == nil {
-		t.Fatal("missing start accepted")
-	}
-	in.StartedAt = start
-	forged := in
-	forged.Links = []fs.Link{{Kind: "handoff", Host: "other"}}
-	if _, err := f.Job("job").Outcome(t.Context(), step, forged); !errors.Is(err, fs.ErrObservationConflict) {
-		t.Fatal("accepted a handoff outside Step", err)
-	}
+	// Only the step, status and optional end affect a replay.
+	in := fs.Observation{Status: "succeeded", Role: "agent", StartedAt: start.Add(time.Second),
+		Links: []fs.Link{{Kind: "handoff", Host: "other"}}}
 	replay, err := f.Job("job").Outcome(t.Context(), step, in)
 	if err != nil || !reflect.DeepEqual(first, replay) {
 		t.Fatal("replay changed", err)

@@ -409,14 +409,13 @@ func TestOutcomeRecovery(t *testing.T) {
 			if err := c.Shutdown(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			merged := r.check(t, tc.status, tc.count)
+			r.check(t, tc.status, tc.count)
 			if tc.mode == "outcome" {
 				// Reproduce the child's verdict from a fresh client after the
-				// outbox has drained, including its saved session link.
+				// outbox has drained, without any saved session details.
 				next, f := deliveryClient(t, cfg)
 				step := fs.Step{Name: "build", Handoff: &fs.Handoff{Host: "origin", IntegrationID: "upstream", ExecutionID: "task"}}
-				merged.EndedAt = time.Time{}
-				if _, err := f.Job(tc.mode).Outcome(t.Context(), step, merged); err != nil {
+				if _, err := f.Job(tc.mode).Outcome(t.Context(), step, fs.Observation{Status: tc.status}); err != nil {
 					t.Fatal(err)
 				}
 				if err := next.Shutdown(t.Context()); err != nil {

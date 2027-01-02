@@ -24,10 +24,13 @@ func joinStep(t *testing.T, events []fs.Event) fs.Observation {
 	o.Links = slices.Clone(o.Links)
 	for _, e := range events[1:] {
 		v := e.Observation
-		if o.JobID != v.JobID || o.StepID != v.StepID || o.Attempt != v.Attempt || o.Role != v.Role || o.ParentStepID != v.ParentStepID {
+		if o.JobID != v.JobID || o.StepID != v.StepID || o.Attempt != v.Attempt || o.Role != "" && v.Role != "" && o.Role != v.Role || o.ParentStepID != v.ParentStepID {
 			t.Fatal("incompatible observations")
 		}
-		if v.StartedAt.Before(o.StartedAt) {
+		if o.Role == "" {
+			o.Role = v.Role
+		}
+		if !v.StartedAt.IsZero() && (o.StartedAt.IsZero() || v.StartedAt.Before(o.StartedAt)) {
 			o.StartedAt = v.StartedAt
 		}
 		if v.EndedAt.After(o.EndedAt) {

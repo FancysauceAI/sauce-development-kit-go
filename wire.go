@@ -33,7 +33,7 @@ type Observation struct {
 	ParentStepID string    `json:"parentStepId,omitempty"`
 	Attempt      int       `json:"attempt"`
 	Status       string    `json:"status"`
-	Role         string    `json:"role"`
+	Role         string    `json:"role,omitempty"`
 	StartedAt    time.Time `json:"startedAt,omitzero"`
 	EndedAt      time.Time `json:"endedAt,omitzero"`
 	Links        []Link    `json:"links,omitempty"`

@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 )
 
 // Outcome queues a verdict for a completed attempt. Supply Status (succeeded,
-// failed or cancelled) and optionally EndedAt. After a restart, supply the
-// original Role and StartedAt too. Replay the returned observation unchanged
-// to preserve any session links. Use Observe to end a running step instead.
+// failed or cancelled) and optionally EndedAt. Role, StartedAt and Links
+// are ignored. The receiver merges the worker's timing and session links.
+// Use the same Step on replay, including its parent and handoff.
 func (j Job) Outcome(ctx context.Context, step Step, in Observation) (Batch, error) {
 	if j == (Job{}) {
 		return Batch{}, nil
@@ -42,8 +41,8 @@ func (j Job) Outcome(ctx context.Context, step Step, in Observation) (Batch, err
 	}
 	scope := j.factory.scope
 	id := observationKey(scope, obs, "finish")
-	obs, err = q.rememberOutcome(id, obs, in)
-	if err != nil {
+	obs.Status, obs.EndedAt = in.Status, in.EndedAt.UTC()
+	if err := q.rememberOutcome(id, obs); err != nil {
 		return Batch{}, err
 	}
 	event := Event{Scope: scope, Version: 2, Observation: obs, EventKey: observationKey(scope, obs, "outcome")}
@@ -53,7 +52,11 @@ func (j Job) Outcome(ctx context.Context, step Step, in Observation) (Batch, err
 	return batch, nil
 }
 
-func (q *factoryQueue) rememberOutcome(id string, obs, in Observation) (Observation, error) {
+func (q *factoryQueue) rememberOutcome(id string, obs Observation) error {
+	data, err := json.Marshal(obs)
+	if err != nil {
+		return err
+	}
 	q.mu.Lock()
 	// A crash must not leave a durable verdict alongside an open step
 	// that recovery would cancel. Wait only for the completion write.
@@ -67,55 +70,21 @@ func (q *factoryQueue) rememberOutcome(id string, obs, in Observation) (Observat
 	defer q.mu.Unlock()
 	if entry := q.ends[id]; entry != nil {
 		end := entry.Value.(*factoryEnd)
-		base := end.finish
-		if base != nil && base.Status != "completed" {
-			return Observation{}, ErrObservationConflict
-		}
-		if end.outcome != nil {
-			base = end.outcome
-		}
-		if in.Role != "" && in.Role != base.Role || !in.StartedAt.IsZero() && !in.StartedAt.Equal(base.StartedAt) {
-			return Observation{}, ErrObservationConflict
-		}
-		obs = *snapshot(*base)
-	} else {
-		if q.attempts[id] != nil {
-			return Observation{}, ErrObservationConflict
-		}
-		if !refID.MatchString(in.Role) || in.StartedAt.IsZero() {
-			return Observation{}, errors.New("fancysauce: expected step role and start time")
-		}
-		obs.Role, obs.StartedAt = in.Role, in.StartedAt.UTC()
-		// Handoffs still come from Step. An exact replay may also carry
-		// the original session appended by the worker.
-		if n := len(in.Links); n > 0 {
-			last := in.Links[n-1]
-			if last.Kind == "original_session" && (last.Source == claude || last.Source == codex) &&
-				validID(last.InstallID) && validID(last.ID) {
-				obs.Links = append(obs.Links, Link{Kind: last.Kind, Source: last.Source, InstallID: last.InstallID, ID: last.ID})
+		if finish := end.finish; finish != nil {
+			if finish.Status != "completed" {
+				return ErrObservationConflict
 			}
-			if !slices.Equal(obs.Links, in.Links) {
-				return Observation{}, ErrObservationConflict
+			if !obs.EndedAt.IsZero() && obs.EndedAt.Before(finish.StartedAt) {
+				return errors.New("fancysauce: invalid step end time")
 			}
 		}
-	}
-	obs.Status, obs.EndedAt = in.Status, in.EndedAt.UTC()
-	if obs.EndedAt.IsZero() {
-		// The receiver takes the latest end. A stable lower bound preserves
-		// the completion time even when a new process doesn't know it.
-		obs.EndedAt = obs.StartedAt
-	}
-	if obs.EndedAt.Before(obs.StartedAt) {
-		return Observation{}, errors.New("fancysauce: invalid step end time")
-	}
-	data, err := json.Marshal(obs)
-	if err != nil {
-		return Observation{}, err
+	} else if q.attempts[id] != nil {
+		return ErrObservationConflict
 	}
 	end := q.endFor(id)
 	if end.outcome != nil && !matchesObservation(end.outcome, data) {
-		return Observation{}, ErrObservationConflict
+		return ErrObservationConflict
 	}
 	end.outcome = snapshot(obs)
-	return obs, nil
+	return nil
 }
