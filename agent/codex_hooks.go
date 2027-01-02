@@ -12,6 +12,7 @@ import (
 
 var pluginID = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview|-staging)?@[a-z0-9._-]+$`)
 
+var managedName = regexp.MustCompile(`^fancysauce(-nightly|-preview|-staging)?\.sh$`)
 var managedPath = regexp.MustCompile(`^/[a-zA-Z0-9_./+-]+$`)
 
 type codexCollector struct {
@@ -76,12 +77,23 @@ func (r codexReply) required(collector codexCollector) (map[string]hook, error) 
 	}
 	if collector.plugin == "" && collector.managed == "" {
 		for _, h := range r.Data[0].Hooks {
-			if h.Enabled && h.Source == "plugin" && pluginID.MatchString(h.PluginID) {
-				if collector.plugin != "" && collector.plugin != h.PluginID {
-					return nil, errors.New("agent: ambiguous Codex collector")
-				}
-				collector.plugin = h.PluginID
+			if !h.Enabled {
+				continue
 			}
+			candidate := codexCollector{}
+			if h.Source == "plugin" && pluginID.MatchString(h.PluginID) {
+				candidate.plugin = h.PluginID
+			} else {
+				path, _, _ := strings.Cut(h.Command, " ")
+				candidate.managed = path
+				if h.EventName != "sessionStart" || !managedName.MatchString(filepath.Base(path)) || !candidate.valid() || !candidate.matches(h) || !candidate.command(h) {
+					continue
+				}
+			}
+			if collector.valid() && (collector.plugin != candidate.plugin || collector.managed != candidate.managed) {
+				return nil, errors.New("agent: ambiguous Codex collector")
+			}
+			collector.plugin, collector.managed = candidate.plugin, candidate.managed
 		}
 	}
 	if !collector.valid() {

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,5 +85,38 @@ func TestSessionDirectoryBoundary(t *testing.T) {
 	dir := filepath.Join(home, "plugins/data/fancysauce-savings-test/state/sessions")
 	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "session")); err == nil && sessionInstall(job, home, "session") != "" {
 		t.Fatal("followed a session symlink")
+	}
+}
+
+func TestManagedCodexDiscovery(t *testing.T) {
+	terminal(t)
+	home := os.Getenv("CODEX_HOME")
+	markSession(t, home, "fancysauce-savings-nightly-fancysauce-nightly", "thread")
+	markSession(t, home, "fancysauce-savings-nightly", "old-thread")
+	for _, tc := range []struct {
+		wrapper, override string
+		want              bool
+	}{
+		{"fancysauce.sh", "", true}, {"fancysauce-nightly.sh", "", true}, {"other.sh", "", false}, {"other.sh", "/etc/codex/hooks/other.sh", true},
+	} {
+		var hooks []hook
+		var completed string
+		for _, e := range []string{"SessionStart", "UserPromptSubmit", "Stop"} {
+			h := hook{Source: "system", SourcePath: "/etc/codex/hooks", TrustStatus: "managed", IsManaged: true, Enabled: true, HandlerType: "command", EventName: strings.ToLower(e[:1]) + e[1:], Command: "/etc/codex/hooks/" + tc.wrapper + " " + e}
+			hooks = append(hooks, h)
+			completed += `{"method":"hook/completed","params":{"threadId":"thread","turnId":"turn","run":{"eventName":"` + h.EventName + `","source":"system","sourcePath":"/etc/codex/hooks","status":"completed"}}}
+`
+		}
+		data, _ := json.Marshal(hooks)
+		dialogue := strings.ReplaceAll(codexPlain, `"hooks":[]`, `"hooks":`+string(data))
+		dialogue = strings.Replace(dialogue, codexDone, completed+`{"method":"rawResponse/completed","params":{"threadId":"thread","turnId":"turn","responseId":"response"}}
+`+codexDone, 1)
+		put(t, "dialogue", dialogue)
+		out, err := (Codex{ManagedHook: tc.override}).Run(t.Context(), testJob(t, "", nil), step, "hello")
+		if tc.want {
+			verifyClaim(t, out, err, "install")
+		} else if err != nil || len(out.Batch.Evidence) > 0 {
+			t.Fatal(err, out)
+		}
 	}
 }
