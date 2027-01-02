@@ -65,6 +65,13 @@ func fakeCLI() {
 		k, v, _ := strings.Cut(pair, "=")
 		env[k] = v
 	}
+	if filepath.Base(os.Args[0]) == "claude" && env["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] != "1" {
+		data, _ := os.ReadFile(filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json"))
+		var settings struct{ Env map[string]string }
+		if json.Unmarshal(data, &settings) == nil {
+			maps.Copy(env, settings.Env)
+		}
+	}
 	log, err := os.Create("invocation")
 	if err != nil {
 		panic(err)
@@ -286,6 +293,7 @@ func TestClaudeOverrides(t *testing.T) {
 	}
 	env["HOME"], env["CLAUDE_CONFIG_DIR"] = home, config
 	env["EXPLICIT"], env["OPENAI_API_KEY"] = "parent", "parent"
+	env["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] = "1"
 	env["ANTHROPIC_API_KEY"], env["ANTHROPIC_BASE_URL"] = "explicit-key", w.BaseURL
 	env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], env["DISABLE_AUTOUPDATER"] = "1", "1"
 	args := append(slices.Clone(claudeArgs), "--model", "test", "--max-turns", "3", "--setting-sources", "project,local", "--tools", "Read,Glob",
@@ -298,6 +306,7 @@ func TestClaudeOverrides(t *testing.T) {
 	}
 	delete(env, "EXPLICIT")
 	delete(env, "OPENAI_API_KEY")
+	delete(env, "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST")
 	delete(env, "ANTHROPIC_API_KEY")
 	delete(env, "ANTHROPIC_BASE_URL")
 	env["CLAUDE_CONFIG_DIR"] = os.Getenv("CLAUDE_CONFIG_DIR")
@@ -367,6 +376,26 @@ read
 		`"id":106,"result":{"contentItems":[],"success":false}`, `"code":-32601`} {
 		if !strings.Contains(frames, want) {
 			t.Fatalf("missing %s in %s", want, frames)
+		}
+	}
+}
+
+func TestClaudeProviderSettings(t *testing.T) {
+	terminal(t)
+	job := testJob(t, "", nil)
+	put(t, filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"https://settings.example","ANTHROPIC_API_KEY":"settings-key"}}`)
+	for _, w := range []Worker{{APIKey: "caller-key"}, {BaseURL: "https://caller.example"}, {}} {
+		put(t, "dialogue", claudePlain)
+		if _, err := (Claude{Worker: w}).Run(t.Context(), job, step, "hello"); err != nil {
+			t.Fatal(err)
+		}
+		inv, _ := recorded(t, ".")
+		key, url := w.APIKey, w.BaseURL
+		if key == "" && url == "" {
+			key, url = "settings-key", "https://settings.example"
+		}
+		if inv.Env["ANTHROPIC_API_KEY"] != key || inv.Env["ANTHROPIC_BASE_URL"] != url {
+			t.Fatal("provider settings overrode host routing")
 		}
 	}
 }

@@ -85,6 +85,9 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		if a.ConfigDir != "" || os.Getenv("CLAUDE_CONFIG_DIR") != "" {
 			env = append(env, "CLAUDE_CONFIG_DIR="+config)
 		}
+		if w.APIKey != "" || w.BaseURL != "" {
+			env = append(env, "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1")
+		}
 		if w.APIKey != "" {
 			env = append(env, "ANTHROPIC_API_KEY="+w.APIKey)
 		}
