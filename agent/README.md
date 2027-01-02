@@ -76,6 +76,8 @@ A missing, ambiguous or unverified collector triggers one warning per CLI per cl
 
 `Result.Text` and `Result.Native` hold the answer and final provider frame. `SessionID` identifies the Claude session or Codex thread. `Plugins` lists Claude plugin names or Codex plugin IDs with enabled hooks. Only `Batch` goes to the factory receiver. The SDK uses top-level Claude request IDs and Codex response IDs. Claude reports request IDs live. Codex reports the session live and holds requests until turn completion, attaching UUIDs only if all raw and cumulative counts agree. On interruption the SDK keeps the observed native IDs without UUIDs. A completed hook alone cannot establish usage delivery.
 
+Pass a context from `signal.NotifyContext` to `Run` so Ctrl-C cancels the CLI, which runs in a separate Unix process group.
+
 The SDK queues a running event before starting the CLI, then reports verified identities and the final outcome. The returned batch includes every record, even on failure or cancellation. Use `ForceFlush(ctx)` at delivery boundaries and `Shutdown(ctx)` with a fresh deadline on exit. See [delivery and recovery](../README.md#delivery-and-recovery) for durable storage and retries.
 
 When [another adapter owns attribution](../README.md#run-agents-without-sdk-factory-attribution), `DisableFactoryAttribution` skips collector staging, verification, raw response subscriptions and factory reporting. Independently configured CLI hooks can still run.

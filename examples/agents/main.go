@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"time"
 
 	fancysauce "github.com/FancysauceAI/sauce-development-kit-go"
@@ -52,7 +53,8 @@ func main() {
 		return
 	}
 	job := factory.Job("job-42")
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 	if _, err := job.Claude(ctx, fancysauce.Step{Name: "build", Attempt: 2}, buildWorker); err != nil {
 		log.Print(err)
 		return
