@@ -144,7 +144,9 @@ job := factory.Job(runID)
 
 The SDK discovers the loaded collector's installation. `Deployment.InstallID` can override it. With no verified collector, the worker runs and the SDK warns once per CLI per client and reports the step without collector evidence. Set `Worker.RequireCollector` to fail before sending the prompt if verification fails.
 
-Each step automatically queues its nonempty batch for background delivery to `/v1/factory-runs`, including failed and canceled runs. The worker still returns its result, batch and error. Delivery never reruns a worker.
+The SDK queues a `running` event before starting the worker and reports verified sessions and requests as they arrive. It groups progress updates for up to a second. Completion, failure or cancellation queues the final event. Delivery runs in the background. The returned `Batch` includes all records, including those already delivered.
+
+Inside a custom launcher, call `fancysauce.ReportProgress(ctx, fancysauce.Result{InstallID: install, SessionID: session})` with the callback context. Send requests in later updates using `Result.Requests`. Returning all IDs at the end still works. A configured installation queues launch evidence at startup. Set `Step.DeferLaunch` when the launcher must verify it first.
 
 You choose the provider, concurrency and worker retry policy. Visit and attempt default to one and can arrive in any order. Omit the launch ID for a fresh one. Use `factory.Run` for a callback-scoped job. The [offline example](examples/agents/main.go) shows the lower-level `job.Claude` and `job.Codex` callbacks with synthetic worker results.
 
@@ -156,7 +158,7 @@ Factory evidence includes the launch, original session and exact provider IDs wh
 
 ### Delivery and recovery
 
-Call `fancy.ForceFlush(ctx)` to wait for steps already queued. Finish running jobs before calling `fancy.Shutdown(ctx)` on exit. Use a fresh context with a deadline so a canceled worker or a prolonged outage doesn't prevent a clean exit.
+Call `fancy.ForceFlush(ctx)` to wait for records already queued, even during a step. Finish running jobs before calling `fancy.Shutdown(ctx)` on exit. Use a fresh context with a deadline so a canceled worker or a prolonged outage doesn't prevent a clean exit.
 
 ```go
 defer func() {
@@ -173,7 +175,8 @@ The sender joins small batches and limits each request to 250 records and 512 Ki
 HTTP 401 or 403 pauses **all factory delivery on that client** until you initialize a new client. A 403 for one unregistered host also blocks other hosts on the same client. Use a separate client per registered host, with a separate outbox for each, to isolate delivery failures.
 
 - Up to 512 batches can wait without a copy on disk, including batches whose outbox write failed. When full, the queue drops the oldest of those batches.
-- Set `Config.FactoryOutbox` to a dedicated private directory for restart recovery. The SDK writes each batch and endpoint before returning from the step, with directory mode `0700` and file mode `0600` on Unix. On Windows, restrict access through the directory ACL. The SDK stores no API key. The next `Init` with that directory replays pending records only to the original endpoint using the current key. Use a separate directory per tenant. A failed write falls back to memory.
+- Set `Config.FactoryOutbox` to a dedicated private directory for restart recovery. The SDK saves the start before invoking the worker. After a crash, replay leaves an unfinished step running. Each batch and its endpoint are written with directory mode `0700` and file mode `0600` on Unix. On Windows, restrict access through the directory ACL. The SDK stores no API key. The next `Init` with that directory replays pending records only to the original endpoint using the current key. Use a separate directory per tenant. A failed write falls back to memory.
+- `Config.FactoryReceipt` receives a `FactoryReceipt` for each automatically queued record with its job ID, event key, record type and result (`accepted`, `dropped` or `waiting` at shutdown). Keep the handler short and concurrency-safe. Shutdown drains pending receipts and can overlap a callback already running.
 - `Config.Warn` receives diagnostics. Recovered retries allow a successful flush. Dropped records, outbox errors and paused delivery remain visible in errors from `ForceFlush` and `Shutdown`. Only persisted data survives exit.
 
 For manual imports, `factory.Send(ctx, batch)` still makes one request. Keep manual batches within the same limits. The receiver accepts an identical record again with HTTP 204, so resending an unchanged batch is safe.
