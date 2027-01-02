@@ -69,7 +69,7 @@ func TestFactoryOutboxRestart(t *testing.T) {
 			if err := c.ForceFlush(t.Context()); !errors.As(err, &failure) || failure.StatusCode != status || !warned.Load() {
 				t.Fatalf("expected HTTP %d and warning, got %v", status, err)
 			}
-			second, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "another", Namespace: "pool", InstallID: "install"})
+			second, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "another", Namespace: "pool"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -111,8 +111,8 @@ func TestFactoryPartialRestart(t *testing.T) {
 		case 2:
 			w.WriteHeader(403)
 		default:
-			if len(b.Events) != 1 || b.Events[0].Observation.Status != "completed" || len(b.Evidence) != 1 {
-				t.Error("replayed a dropped event or lost evidence")
+			if len(b.Events) != 1 || b.Events[0].Observation.Status != "completed" {
+				t.Error("replayed a dropped event or lost completion")
 			}
 			w.WriteHeader(204)
 		}

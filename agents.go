@@ -12,21 +12,15 @@ import (
 	"github.com/FancysauceAI/sauce-development-kit-go/internal/worker"
 )
 
-const (
-	claude = "claude-code"
-	codex  = "codex-cli"
-)
-
 // Deployment identifies a registered worker. IntegrationID defaults to Config.Name.
-// InstallID overrides the installation discovered by a worker.
 type Deployment struct {
-	TenantID, IntegrationID, Host, Namespace, InstallID string
+	TenantID, IntegrationID, Host, Namespace string
 }
 
 type Factory struct {
-	client               *Client
-	scope                Scope
-	namespace, installID string
+	client    *Client
+	scope     Scope
+	namespace string
 }
 
 type Job struct {
@@ -46,22 +40,14 @@ type Step struct {
 	Visit, Attempt         int
 	LaunchID, ParentStepID string
 	Handoff                *Handoff
-	// DeferLaunch waits for the worker to verify the collector, even with an installation override.
-	DeferLaunch bool
 }
 
-// Result contains only the identities observed by the worker for one session.
-type Result struct {
-	SessionID string
-	Requests  []Request
-	// InstallID identifies the loaded collector. NoCollector suppresses all collector claims.
-	InstallID   string
-	NoCollector bool
-}
+// Result identifies the session reported by the worker, if any.
+type Result struct{ SessionID string }
 
 // Invoke runs the client's worker with the supplied environment additions.
-// When factory attribution is disabled, the additions are nil and identities
-// are ignored. Otherwise return observed identities even on provider errors.
+// When factory attribution is disabled, the additions are nil and the session
+// is ignored. Otherwise return it even on provider errors.
 type Invoke func(context.Context, []string) (Result, error)
 
 func (client *Client) Factory(c Deployment) (*Factory, error) {
@@ -77,15 +63,14 @@ func (client *Client) Factory(c Deployment) (*Factory, error) {
 	if c.IntegrationID == "" {
 		c.IntegrationID = client.name
 	}
-	if !validID(c.TenantID) || !validID(c.IntegrationID) || (c.InstallID != "" && !validID(c.InstallID)) ||
+	if !validID(c.TenantID) || !validID(c.IntegrationID) ||
 		strings.TrimSpace(c.Host) == "" || !refID.MatchString(c.Namespace) {
-		return nil, errors.New("fancysauce: invalid scope, namespace or installation")
+		return nil, errors.New("fancysauce: invalid scope or namespace")
 	}
 	return &Factory{
 		client:    client,
 		scope:     Scope{TenantID: c.TenantID, IntegrationID: c.IntegrationID, Host: deliveryHost(c.Host)},
 		namespace: c.Namespace,
-		installID: c.InstallID,
 	}, nil
 }
 
@@ -111,33 +96,22 @@ func (f *Factory) Run(id string, work func(Job) error) error {
 	return work(job)
 }
 
-// FactoryAttributionEnabled tells worker adapters whether to prepare a collector.
+// FactoryAttributionEnabled reports whether the job records steps.
 func (j Job) FactoryAttributionEnabled() bool {
 	return j.factory != nil && j.factory.client != nil && !j.factory.client.disableFactoryAttribution
 }
 
-// CollectorInstallID resolves the deployment override or a valid discovered ID.
-func (j Job) CollectorInstallID(discovered string) string {
-	if j.factory != nil && j.factory.installID != "" {
-		return j.factory.installID
-	}
-	if validID(discovered) {
-		return discovered
-	}
-	return ""
-}
-
 // Claude invokes the worker once. A worker error can accompany a nonempty batch.
 func (j Job) Claude(ctx context.Context, step Step, invoke Invoke) (Batch, error) {
-	return j.run(ctx, step, claude, invoke)
+	return j.run(ctx, step, invoke)
 }
 
 // Codex invokes the worker once. A worker error can accompany a nonempty batch.
 func (j Job) Codex(ctx context.Context, step Step, invoke Invoke) (Batch, error) {
-	return j.run(ctx, step, codex, invoke)
+	return j.run(ctx, step, invoke)
 }
 
-func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke) (Batch, error) {
+func (j Job) run(ctx context.Context, step Step, invoke Invoke) (Batch, error) {
 	if err := ctx.Err(); err != nil {
 		return Batch{}, err
 	}
@@ -171,25 +145,14 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		step.LaunchID = rand.Text()
 	}
 	scope := j.factory.scope
-	launch := Evidence{
-		Scope: scope, Version: 1, Kind: "launch",
-		JobID: j.id, StepID: obs.StepID, Attempt: obs.Attempt,
-		LaunchID: step.LaunchID, Provider: provider,
-		EventKey: key("launch", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID),
-	}
 	env := []string{
 		"FANCYSAUCE_FACTORY_NAMESPACE=" + j.factory.namespace,
 		"FANCYSAUCE_FACTORY_RUN_ENV=SOUS_RUN_ID", "SOUS_RUN_ID=" + j.id,
 		"FANCYSAUCE_FACTORY_LAUNCH_ENV=SOUS_LAUNCH_ID", "SOUS_LAUNCH_ID=" + step.LaunchID,
 	}
 	obs.StartedAt, obs.Status = time.Now().UTC(), "running"
-	p := &stepProgress{job: j, launch: launch, seen: make(map[string]bool)}
-	p.start = p.event("start", obs)
-	start := Batch{Events: []Event{p.start}}
-	if !step.DeferLaunch && j.factory.installID != "" {
-		p.launch.InstallID = j.factory.installID
-		start.Evidence = []Evidence{p.launch}
-	}
+	p := &stepProgress{q: q, launchID: step.LaunchID}
+	p.start = Event{Scope: scope, Version: 2, Observation: obs, EventKey: key("start", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID)}
 	id := observationKey(scope, obs, "finish")
 	p.mu.Lock()
 	if !q.register(id, p) {
@@ -200,7 +163,7 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	}
 	defer q.unregister(id)
 	if adapter == nil {
-		p.queue(start, false, nil)
+		p.running(p.start)
 	} else {
 		// Reserve the attempt now, but leave no open record until the
 		// launcher hands the adapter a process.
@@ -224,20 +187,13 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		if !p.start.Observation.StartedAt.IsZero() {
 			obs.StartedAt = p.start.Observation.StartedAt
 		}
-		if recordErr := p.record(result, &obs); recordErr != nil && recordErr != ErrObservationConflict {
+		if recordErr := p.finish(result, obs); recordErr != nil && recordErr != ErrObservationConflict {
 			err = errors.Join(err, recordErr)
 		}
 	}
 	batch := p.batch
-	p.batch, p.seen, p.pending = Batch{}, nil, nil
+	p.batch = Batch{}
 	p.mu.Unlock()
-	if p.launch.InstallID == "" || result.NoCollector {
-		msg := "collector unavailable or unverified"
-		if adapter != nil && len(adapter.Ambiguous) > 0 {
-			msg = "ambiguous collector data folders: " + strings.Join(adapter.Ambiguous, ", ")
-		}
-		q.warn(provider + ": " + msg + ", sending the step without collector evidence")
-	}
 	return batch, err
 }
 

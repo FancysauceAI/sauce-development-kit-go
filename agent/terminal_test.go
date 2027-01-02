@@ -13,13 +13,14 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
 )
 
-func testJob(t *testing.T, install string, warn func(string)) fs.Job {
+func testJob(t *testing.T, warn func(string)) fs.Job {
 	t.Helper()
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
@@ -30,7 +31,7 @@ func testJob(t *testing.T, install string, warn func(string)) fs.Job {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Shutdown(context.Background()) })
-	f, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: install})
+	f, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +48,16 @@ type invocation struct {
 func TestMain(m *testing.M) {
 	switch filepath.Base(os.Args[0]) {
 	case "claude", "codex":
+		// Skip the race detector's one-second exit sleep in each fake CLI.
+		if os.Getenv("GORACE") == "" {
+			bin, err := os.Executable()
+			if err != nil {
+				panic(err)
+			}
+			if err := syscall.Exec(bin, os.Args, append(os.Environ(), "GORACE=atexit_sleep_ms=0")); err != nil {
+				panic(err)
+			}
+		}
 		fakeCLI()
 		return
 	}
@@ -54,12 +65,8 @@ func TestMain(m *testing.M) {
 }
 
 func fakeCLI() {
-	if slices.Contains(os.Args, "list") {
-		data, _ := os.ReadFile("installed")
-		fmt.Println(string(data))
-		return
-	}
 	dir, _ := os.Getwd()
+	_ = os.Unsetenv("GORACE")
 	env := map[string]string{}
 	for _, pair := range os.Environ() {
 		k, v, _ := strings.Cut(pair, "=")
@@ -78,9 +85,6 @@ func fakeCLI() {
 	}
 	defer log.Close()
 	_ = json.NewEncoder(log).Encode(invocation{os.Args[1:], env, dir})
-	var start struct {
-		Request struct{ Plugins []struct{ Path string } }
-	}
 	in := bufio.NewScanner(os.Stdin)
 	data, _ := os.ReadFile("dialogue")
 	for line := range strings.Lines(string(data)) {
@@ -90,22 +94,6 @@ func fakeCLI() {
 				return
 			}
 			fmt.Fprintln(log, in.Text())
-			if strings.Contains(in.Text(), `"plugins":`) {
-				_ = json.Unmarshal(in.Bytes(), &start)
-			}
-		case "collect", "inline":
-			home, name, id := os.Getenv("CLAUDE_CONFIG_DIR"), "fancysauce-savings-test-market", "session"
-			if strings.TrimSpace(line) == "inline" {
-				name = "fancysauce-savings-inline"
-			}
-			if filepath.Base(os.Args[0]) == "codex" {
-				home, name, id = os.Getenv("CODEX_HOME"), "fancysauce-savings-test", "thread"
-			} else if home == "" {
-				home = filepath.Join(os.Getenv("HOME"), ".claude")
-			}
-			if err := os.MkdirAll(filepath.Join(home, "plugins", "data", name, "state", "sessions", id), 0700); err != nil {
-				panic(err)
-			}
 		case "large":
 			fmt.Printf(`{"type":"user","method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"image","data":"%s"}}}`+"\n", strings.Repeat("a", 5<<20))
 		case "hold":
@@ -117,15 +105,7 @@ func fakeCLI() {
 			}
 		case "wait":
 			time.Sleep(time.Minute)
-		case "install":
-			path, _ := os.ReadFile("install-path")
-			if err := os.WriteFile(string(path), []byte(`{"install_id":"new-install"}`), 0600); err != nil {
-				panic(err)
-			}
 		default:
-			if len(start.Request.Plugins) == 1 {
-				line = strings.ReplaceAll(line, "$STAGED", start.Request.Plugins[0].Path)
-			}
 			fmt.Print(line)
 		}
 	}
@@ -189,18 +169,14 @@ const codexStart = `read
 read
 read
 `
-const codexThread = `read
-{"id":3,"result":{"thread":{"id":"thread"},"modelProvider":"openai"}}
+const codexThread = `{"id":2,"result":{"thread":{"id":"thread"},"modelProvider":"openai"}}
 read
 `
-const codexTurn = `read
-{"id":5,"result":{"turn":{"id":"turn"}}}
+const codexTurn = `{"id":3,"result":{"turn":{"id":"turn"}}}
 `
 const codexDone = `{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed","items":[{"type":"agentMessage","text":"done"}]}}}
 `
-const codexPlain = codexStart + `{"id":2,"result":{"data":[{"hooks":[]}]}}
-` + codexThread + `{"id":4,"result":{"data":[{"hooks":[]}]}}
-` + codexTurn + codexDone
+const codexPlain = codexStart + codexThread + codexTurn + codexDone
 
 var claudeArgs = []string{"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--permission-prompts", "none", "--await-initialize"}
 var codexArgs = []string{"app-server", "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false"}
@@ -265,7 +241,7 @@ func checkInvocation(t *testing.T, env map[string]string, args []string) string 
 func TestTerminalDefaults(t *testing.T) {
 	base := terminal(t)
 	warnings := 0
-	job := testJob(t, "", func(string) { warnings++ })
+	job := testJob(t, func(string) { warnings++ })
 	for i := range 2 {
 		for j, claude := range []bool{true, false} {
 			env := maps.Clone(base)
@@ -280,8 +256,8 @@ func TestTerminalDefaults(t *testing.T) {
 			}
 			put(t, "dialogue", script)
 			out, err := run(t.Context(), job, attempt(2*i+j+1), "hello")
-			if err != nil || out.Text != "done" || out.SessionID == "" || len(out.Batch.Events) != 2 || len(out.Batch.Evidence) != 0 || len(out.Batch.Events[0].Observation.Links) != 0 {
-				t.Fatal("missing collector must keep only the step", out, err)
+			if err != nil || out.Text != "done" || out.SessionID == "" || len(out.Batch.Events) != 3 || out.Batch.Events[2].Observation.SessionID != out.SessionID || len(out.Batch.Events[0].Observation.Links) != 0 {
+				t.Fatal("missing session or answer", out, err)
 			}
 			frames := checkInvocation(t, env, args)
 			if !strings.Contains(frames, "hello") || strings.Contains(frames, `"plugins":`) {
@@ -289,25 +265,25 @@ func TestTerminalDefaults(t *testing.T) {
 			}
 			if !claude {
 				dir, _ := os.Getwd()
-				want := fmt.Sprintf(`"params":{"cwd":%q,"ephemeral":false,"experimentalRawEvents":false}`, dir)
+				want := fmt.Sprintf(`"params":{"cwd":%q,"ephemeral":false}`, dir)
 				if !strings.Contains(frames, want) {
 					t.Fatal(frames)
 				}
 			}
 		}
 	}
-	if warnings != 2 {
-		t.Fatalf("got %d warnings, want one per CLI", warnings)
+	if warnings != 0 {
+		t.Fatalf("got %d warnings, want none", warnings)
 	}
 }
 
 func TestClaudeOverrides(t *testing.T) {
 	env := terminal(t)
-	job := testJob(t, "", nil)
+	job := testJob(t, nil)
 	home, config, extra := physicalDir(t), t.TempDir(), t.TempDir()
 	w := Worker{Home: home, Model: "test", APIKey: "explicit-key", BaseURL: "http://127.0.0.1:1", Ephemeral: true,
-		Env: []string{"EXPLICIT", "OPENAI_API_KEY"}, MCPServers: map[string]map[string]any{"search": {"command": "search", "env": map[string]string{"TOKEN": "synthetic-token"}}}}
-	a := Claude{Worker: w, ConfigDir: config, PluginDirs: []string{extra}, SettingSources: []string{"project", "local"}, Tools: []string{"Read", "Glob"}, MaxTurns: 3}
+		Env: []string{"EXPLICIT", "OPENAI_API_KEY"}, MCPServers: map[string]map[string]any{"search": {"command": "search", "env": map[string]string{"MODE": "test"}}}}
+	a := Claude{Worker: w, ConfigDir: config, PluginDirs: []string{extra, home}, SettingSources: []string{"project", "local"}, Tools: []string{"Read", "Glob"}, MaxTurns: 3}
 	put(t, "dialogue", strings.Replace(claudePlain, `"response":{}`, `"response":{"mcp_servers_applied":true}`, 1))
 	if _, err := a.Run(t.Context(), job, step, "hello"); err != nil {
 		t.Fatal(err)
@@ -318,9 +294,9 @@ func TestClaudeOverrides(t *testing.T) {
 	env["ANTHROPIC_API_KEY"], env["ANTHROPIC_BASE_URL"] = "explicit-key", w.BaseURL
 	env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], env["DISABLE_AUTOUPDATER"] = "1", "1"
 	args := append(slices.Clone(claudeArgs), "--model", "test", "--max-turns", "3", "--setting-sources", "project,local", "--tools", "Read,Glob",
-		"--strict-mcp-config", "--no-session-persistence", "--plugin-dir", extra)
+		"--strict-mcp-config", "--no-session-persistence", "--plugin-dir", extra, "--plugin-dir", home)
 	frames := checkInvocation(t, env, args)
-	if !strings.Contains(frames, `"mcpServers":{"search":{"command":"search","env":{"TOKEN":"synthetic-token"}}}`) {
+	if !strings.Contains(frames, `"mcpServers":{"search":{"command":"search","env":{"MODE":"test"}}}`) {
 		t.Fatal("missing MCP initialization")
 	}
 	put(t, "dialogue", claudePlain)
@@ -346,7 +322,7 @@ func TestClaudeOverrides(t *testing.T) {
 
 func TestCodexOverrides(t *testing.T) {
 	env := terminal(t)
-	job := testJob(t, "", nil)
+	job := testJob(t, nil)
 	home, config := physicalDir(t), t.TempDir()
 	w := Worker{Home: home, Model: "test", APIKey: "explicit-key", Ephemeral: true, Env: []string{"EXPLICIT"},
 		MCPServers: map[string]map[string]any{"search": {"enabled_tools": []string{"lookup"}}}}
@@ -362,7 +338,7 @@ func TestCodexOverrides(t *testing.T) {
 	args = append(args, "-c", `model_provider="factory"`, "-c", `model_providers.factory={name="Factory",base_url="https://api.openai.com/v1",env_key="FACTORY_MODEL_KEY",wire_api="responses"}`)
 	frames := checkInvocation(t, env, args)
 	dir, _ := os.Getwd()
-	want := fmt.Sprintf(`"params":{"config":{"mcp_servers":{"other":{"enabled":false},"search":{"enabled_tools":["lookup"]}}},"cwd":%q,"ephemeral":true,"experimentalRawEvents":false,"model":"test","modelProvider":"factory","sandbox":"read-only"}`, dir)
+	want := fmt.Sprintf(`"params":{"config":{"mcp_servers":{"other":{"enabled":false},"search":{"enabled_tools":["lookup"]}}},"cwd":%q,"ephemeral":true,"model":"test","modelProvider":"factory","sandbox":"read-only"}`, dir)
 	if !strings.Contains(frames, want) {
 		t.Fatal(frames)
 	}
@@ -380,7 +356,7 @@ func TestCodexOverrides(t *testing.T) {
 
 func TestAgentRefusesPrompts(t *testing.T) {
 	terminal(t)
-	job := testJob(t, "", nil)
+	job := testJob(t, nil)
 	put(t, "dialogue", strings.Replace(claudePlain, claudeDone, `{"type":"control_request","request_id":"check","request":{"subtype":"can_use_tool"}}
 read
 `+claudeDone, 1))
@@ -389,9 +365,9 @@ read
 	if err != nil || out.Text != "done" || !strings.Contains(frames, `"behavior":"deny"`) || !strings.Contains(frames, `"request_id":"check"`) {
 		t.Fatal(err, frames)
 	}
-	dialogue := strings.Replace(codexPlain, `{"id":5,`, `{"id":"early","method":"item/commandExecution/requestApproval","params":{}}
+	dialogue := strings.Replace(codexPlain, `{"id":3,`, `{"id":"early","method":"item/commandExecution/requestApproval","params":{}}
 read
-{"id":5,`, 1)
+{"id":3,`, 1)
 	var requests strings.Builder
 	for i, method := range []string{"item/fileChange/requestApproval", "item/permissions/requestApproval", "mcpServer/elicitation/request", "item/tool/requestUserInput", "execCommandApproval", "applyPatchApproval", "item/tool/call", "unknown/request"} {
 		fmt.Fprintf(&requests, "{\"id\":%d,\"method\":%q,\"params\":{}}\nread\n", 100+i, method)
@@ -413,7 +389,7 @@ read
 
 func TestClaudeProviderSettings(t *testing.T) {
 	terminal(t)
-	job := testJob(t, "", nil)
+	job := testJob(t, nil)
 	put(t, filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"https://settings.example","ANTHROPIC_API_KEY":"settings-key"}}`)
 	for i, w := range []Worker{{APIKey: "caller-key"}, {BaseURL: "https://caller.example"}, {}} {
 		put(t, "dialogue", claudePlain)
@@ -431,20 +407,16 @@ func TestClaudeProviderSettings(t *testing.T) {
 	}
 }
 
-const codexMCP = codexStart + `{"id":2,"result":{"data":[{"hooks":[]}]}}
+const codexMCP = codexStart + `{"id":2,"result":{"config":{"mcp_servers":{"search":{"command":"lookup"},"other":{"command":"example"}}}}}
 read
-{"id":3,"result":{"config":{"mcp_servers":{"search":{"command":"lookup"},"other":{"command":"example"}}}}}
+{"id":3,"result":{"thread":{"id":"thread"},"modelProvider":"openai"}}
 read
-{"id":4,"result":{"thread":{"id":"thread"},"modelProvider":"openai"}}
-read
-{"id":5,"result":{"data":[{"hooks":[]}]}}
-read
-{"id":6,"result":{"turn":{"id":"turn"}}}
+{"id":4,"result":{"turn":{"id":"turn"}}}
 ` + codexDone
 
 func TestCodexEmptyMCPServers(t *testing.T) {
 	terminal(t)
-	job := testJob(t, "", nil)
+	job := testJob(t, nil)
 	a := Codex{Worker: Worker{MCPServers: map[string]map[string]any{}}}
 	put(t, "dialogue", codexMCP)
 	if _, err := a.Run(t.Context(), job, step, "hello"); err != nil {
@@ -462,12 +434,12 @@ func TestCodexEmptyMCPServers(t *testing.T) {
 
 func TestLargeToolFrame(t *testing.T) {
 	terminal(t)
-	job := testJob(t, "", nil)
+	job := testJob(t, nil)
 	put(t, "dialogue", strings.Replace(claudePlain, claudeDone, "large\n"+claudeDone, 1))
 	if out, err := (Claude{}).Run(t.Context(), job, step, "hello"); err != nil || out.Text != "done" {
 		t.Fatal(err)
 	}
-	put(t, "dialogue", strings.Replace(codexPlain, `{"id":5,`, "large\n"+`{"id":5,`, 1))
+	put(t, "dialogue", strings.Replace(codexPlain, `{"id":3,`, "large\n"+`{"id":3,`, 1))
 	if out, err := (Codex{}).Run(t.Context(), job, attempt(2), "hello"); err != nil || out.Text != "done" {
 		t.Fatal(err)
 	}

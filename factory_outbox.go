@@ -88,18 +88,33 @@ func isBatch(name string) bool {
 	return strings.HasPrefix(name, "factory-") && strings.HasSuffix(name, ".json")
 }
 
+// Distinguish obsolete usage-only files from corrupt or missing batches.
+func legacyBatch(data []byte) bool {
+	var f struct {
+		Batch struct{ Evidence []json.RawMessage }
+	}
+	return json.Unmarshal(data, &f) == nil && len(f.Batch.Evidence) > 0
+}
+
 func (q *factoryQueue) claimBatch(path string) *queuedRun {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil // Another sender finished this file after ReadDir.
 	}
 	var f outboxFile
-	if err != nil || json.Unmarshal(data, &f) != nil || f.Endpoint == "" || len(f.Batch.Events)+len(f.Batch.Evidence) == 0 {
+	if err != nil || json.Unmarshal(data, &f) != nil || f.Endpoint == "" || (len(f.Batch.Events) == 0 && !legacyBatch(data)) {
 		q.fail(fmt.Errorf("fancysauce: cannot restore factory batch %q", filepath.Base(path)))
 		return nil
 	}
 	if f.Endpoint != q.endpoint {
 		q.warn("factory outbox contains batches for another endpoint")
+		return nil
+	}
+	// Older versions also wrote batches with only usage records.
+	if len(f.Batch.Events) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			q.fail(errors.New("fancysauce: cannot remove empty factory batch"))
+		}
 		return nil
 	}
 	if q.owner != nil {
@@ -261,7 +276,7 @@ func (q *factoryQueue) checkpoint(r *queuedRun, original int) {
 		return
 	}
 	var failure error
-	switch n := len(r.Events) + len(r.Evidence); {
+	switch n := len(r.Events); {
 	case n == 0:
 		if err := os.Remove(r.file); err != nil && !errors.Is(err, os.ErrNotExist) {
 			failure = errors.New("fancysauce: cannot remove completed factory batch")

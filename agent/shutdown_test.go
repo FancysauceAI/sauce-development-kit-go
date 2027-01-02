@@ -16,7 +16,7 @@ func frameProcess(frames string) Process {
 		Wait: func() error { return nil }, Stop: func() error { return nil }}
 }
 
-func TestFailedStopReleasesResume(t *testing.T) {
+func TestFailedStopBoundsWait(t *testing.T) {
 	blocked := make(chan struct{})
 	defer close(blocked)
 	stopErr := errors.New("sandbox stop failed")
@@ -40,15 +40,6 @@ func TestFailedStopReleasesResume(t *testing.T) {
 	case <-time.After(12 * time.Second):
 		t.Fatal("stuck waiting for failed stop")
 	}
-	a.Start = func(context.Context, Command) (Process, error) {
-		return frameProcess(strings.ReplaceAll(claudePlain, "read\n", "")), nil
-	}
-	for range 2 {
-		out, err := a.Run(t.Context(), fs.Job{}, fs.Step{}, "hello")
-		if err != nil || out.Text != "done" {
-			t.Fatal("resume remained locked", err)
-		}
-	}
 }
 
 func TestCancelDuringProviderFailureCleanup(t *testing.T) {
@@ -62,9 +53,9 @@ func TestCancelDuringProviderFailureCleanup(t *testing.T) {
 		p.Stop = func() error { cancel(); return nil }
 		return p, nil
 	}}}
-	out, err := a.Run(ctx, testJob(t, "", nil), step, "hello")
+	out, err := a.Run(ctx, testJob(t, nil), step, "hello")
 	e := wantKind(t, err, RateLimit)
-	if e.RetryAt.Unix() != 2000000000 || out.Batch.Events[1].Observation.Status != "failed" {
+	if e.RetryAt.Unix() != 2000000000 || out.Batch.Events[2].Observation.Status != "failed" {
 		t.Fatal("lost provider error or failed status")
 	}
 }
@@ -126,7 +117,7 @@ func TestCleanupPreservesSuccessfulTurn(t *testing.T) {
 				}
 				return p, nil
 			}}
-			job := testJob(t, "", nil)
+			job := testJob(t, nil)
 			var out Result
 			var err error
 			if provider == "claude" {

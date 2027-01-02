@@ -18,7 +18,6 @@ type queuedRun struct {
 	recovered bool
 	seq       uint64
 	boundary  bool
-	ready     time.Time
 }
 
 type factoryQueue struct {
@@ -37,13 +36,13 @@ type factoryQueue struct {
 	pending, active        []*queuedRun
 	memory                 int // Waiting batches with no durable copy.
 	last                   uint64
-	changed, wake          chan struct{}
+	changed                chan struct{}
 	cancel                 context.CancelFunc
 	failure, paused, retry error
 	stopped                bool
 	warningCalls           int
 	receipts               factoryReceipts
-	records                []factoryRecord
+	records                []*Event
 }
 
 func (q *factoryQueue) init(c *Client, send requestFunc, endpoint, dir string) {
@@ -54,16 +53,12 @@ func (q *factoryQueue) init(c *Client, send requestFunc, endpoint, dir string) {
 }
 
 // The caller owns the returned batch, including its nested links.
-func (q *factoryQueue) enqueue(b Batch, progress bool, open string, saved chan struct{}) {
+func (q *factoryQueue) enqueue(b Batch, open string, saved chan struct{}) {
 	b.Events = slices.Clone(b.Events)
 	for i := range b.Events {
 		b.Events[i].Observation.Links = slices.Clone(b.Events[i].Observation.Links)
 	}
-	b.Evidence = slices.Clone(b.Evidence)
 	run := &queuedRun{Batch: b}
-	if progress {
-		run.ready = time.Now().Add(time.Second)
-	}
 	if q.dir != "" {
 		if open != "" {
 			run.file = finalPath(open)
@@ -105,17 +100,6 @@ func (q *factoryQueue) enqueue(b Batch, progress bool, open string, saved chan s
 		q.fail(errors.New("fancysauce: factory run finished after shutdown began"))
 		return
 	}
-	// Pack small updates into bounded batches, without crossing a flush boundary.
-	if n := len(q.pending); progress && n > 0 && run.file == "" {
-		last := q.pending[n-1]
-		if last.file == "" && !last.boundary && !last.ready.IsZero() && len(last.Events)+len(last.Evidence)+len(b.Events)+len(b.Evidence) <= maxFactoryRecords {
-			last.Events = append(last.Events, b.Events...)
-			last.Evidence = append(last.Evidence, b.Evidence...)
-			q.signal()
-			q.mu.Unlock()
-			return
-		}
-	}
 	full := run.file == "" && q.memory == factoryQueueLimit
 	if full {
 		i := slices.IndexFunc(q.pending, func(r *queuedRun) bool { return r.file == "" })
@@ -132,10 +116,9 @@ func (q *factoryQueue) enqueue(b Batch, progress bool, open string, saved chan s
 	}
 }
 
-// Caller holds q.mu. Wake an idle sender for newly claimed batches too.
+// Caller holds q.mu.
 func (q *factoryQueue) queue(run *queuedRun) {
 	q.append(run)
-	q.signal()
 	if q.cancel == nil && q.paused == nil {
 		q.start()
 	}
@@ -178,25 +161,6 @@ func (q *factoryQueue) start() {
 	go q.run(ctx)
 }
 
-func (q *factoryQueue) signal() {
-	if q.wake != nil {
-		close(q.wake)
-		q.wake = nil
-	}
-}
-
-// A start, finish, flush or full request bypasses the progress window.
-func (q *factoryQueue) delay() time.Duration {
-	n := 0
-	for _, r := range q.pending {
-		n += len(r.Events) + len(r.Evidence)
-		if r.boundary || r.ready.IsZero() || n >= maxFactoryRecords {
-			return 0
-		}
-	}
-	return time.Until(q.pending[0].ready)
-}
-
 func (q *factoryQueue) run(ctx context.Context) {
 	// Give steps finishing together a short window to share a request.
 	select {
@@ -205,22 +169,10 @@ func (q *factoryQueue) run(ctx context.Context) {
 	}
 	q.mu.Lock()
 	for len(q.pending) > 0 && ctx.Err() == nil {
-		if delay := q.delay(); delay > 0 {
-			wake := make(chan struct{})
-			q.wake = wake
-			q.mu.Unlock()
-			select {
-			case <-ctx.Done():
-			case <-wake:
-			case <-time.After(delay):
-			}
-			q.mu.Lock()
-			continue
-		}
 		count := 0
 		for len(q.pending) > 0 {
 			r := q.pending[0]
-			n := len(r.Events) + len(r.Evidence)
+			n := len(r.Events)
 			if count > 0 && count+n > maxFactoryRecords {
 				break
 			}
@@ -263,7 +215,6 @@ func (q *factoryQueue) boundary() uint64 {
 	defer q.mu.Unlock()
 	if n := len(q.pending); n > 0 {
 		q.pending[n-1].boundary = true
-		q.signal()
 	}
 	return q.last
 }

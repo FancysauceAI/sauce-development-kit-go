@@ -14,28 +14,6 @@ type claudeResult struct {
 	ErrorType  string `json:"api_error_type"`
 	Startup    string `json:"startup_failure_reason"`
 	Stop       string `json:"stop_reason"`
-	Models     map[string]struct {
-		InputTokens, OutputTokens, CacheReadInputTokens, CacheCreationInputTokens int64
-		CostUSD                                                                   *float64
-	} `json:"model_usage_since_last_result"`
-	Usage *struct {
-		Input  int64 `json:"input_tokens"`
-		Output int64 `json:"output_tokens"`
-		Read   int64 `json:"cache_read_input_tokens"`
-		Write  int64 `json:"cache_creation_input_tokens"`
-	}
-}
-
-func (r claudeResult) usage(model string) map[string]Usage {
-	// modelUsage and total_cost_usd include prior turns on resume.
-	usage := make(map[string]Usage)
-	for name, u := range r.Models {
-		usage[name] = Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, CacheReadTokens: u.CacheReadInputTokens, CacheWriteTokens: u.CacheCreationInputTokens, CostUSD: u.CostUSD}
-	}
-	if u := r.Usage; len(usage) == 0 && u != nil && model != "" {
-		usage[model] = Usage{InputTokens: u.Input, OutputTokens: u.Output, CacheReadTokens: u.Read, CacheWriteTokens: u.Write}
-	}
-	return usage
 }
 
 func (r claudeResult) failure(f claudeFrame, retryAt time.Time) error {

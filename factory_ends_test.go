@@ -26,7 +26,7 @@ func TestAgentEndConflict(t *testing.T) {
 		called = true
 		return fs.Result{}, nil
 	})
-	if err != nil || !called || len(again.Events)+len(again.Evidence) != 0 {
+	if err != nil || !called || len(again.Events) != 0 {
 		t.Fatal("repeat blocked work or sent another end", err)
 	}
 	obs := b.Events[1].Observation
@@ -150,14 +150,18 @@ func TestObservedEndDuringAgentRun(t *testing.T) {
 	job := client(t, "worker").Job("job")
 	step := fs.Step{Name: "build"}
 	b, err := job.Claude(t.Context(), step, func(ctx context.Context, _ []string) (fs.Result, error) {
-		_, err := job.Observe(ctx, step, fs.Observation{Role: "agent", Status: "failed", StartedAt: time.Unix(1, 0), EndedAt: time.Unix(2, 0)})
-		if err != nil {
-			t.Fatal(err)
+		fs.ReportProgress(ctx, fs.Result{SessionID: "thread"})
+		in := fs.Observation{Role: "agent", Status: "failed", StartedAt: time.Unix(1, 0), EndedAt: time.Unix(2, 0)}
+		for range 2 {
+			end, err := job.Observe(ctx, step, in)
+			if err != nil || len(end.Events) != 1 || end.Events[0].Observation.SessionID != "thread" {
+				t.Fatal("watchdog lost session", err, end)
+			}
 		}
 		return fs.Result{}, nil
 	})
-	if err != nil || len(b.Events) != 1 || b.Events[0].Observation.Status != "running" {
-		t.Fatal("queued a conflicting agent end", err)
+	if err != nil || len(b.Events) != 2 || b.Events[0].Observation.Status != "running" || b.Events[1].Observation.Status != "running" {
+		t.Fatal("queued a conflicting agent end", err, b)
 	}
 }
 

@@ -19,7 +19,7 @@ func TestCodexFinalMessage(t *testing.T) {
 			prefix = streamed
 		}
 		put(t, "dialogue", strings.Replace(codexPlain, codexDone, prefix+`{"method":"turn/completed","params":{"threadId":"thread","turn":`+final+"}}\n", 1))
-		out, err := (Codex{}).Run(t.Context(), testJob(t, "", nil), step, "hello")
+		out, err := (Codex{}).Run(t.Context(), testJob(t, nil), step, "hello")
 		if err != nil || out.Text != "done" || string(out.Native) != final {
 			t.Errorf("got %q, error %v", out.Text, err)
 		}

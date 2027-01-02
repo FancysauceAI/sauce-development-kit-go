@@ -94,11 +94,11 @@ func TestOutcome(t *testing.T) {
 			}
 			want.Status = status
 			first, err := job.Outcome(t.Context(), step, in)
-			if err != nil || len(first.Events) != 1 || len(first.Evidence) != 0 || first.Events[0].EventKey == end.EventKey {
+			if err != nil || len(first.Events) != 1 || first.Events[0].EventKey == end.EventKey {
 				t.Fatal("missing independent outcome", first, err)
 			}
 			repeat, err := job.Outcome(t.Context(), step, in)
-			if err != nil || !reflect.DeepEqual(first, repeat) || !slices.Equal(first.Events[0].Observation.Links, want.Links[:1]) {
+			if err != nil || !reflect.DeepEqual(first, repeat) || first.Events[0].Observation.SessionID != "" || !slices.Equal(first.Events[0].Observation.Links, want.Links) {
 				t.Fatal("changed outcome or included session", repeat, err)
 			}
 			repeat.Events[0].Observation.Links[0].Host = "mutated"
@@ -128,58 +128,46 @@ func TestOutcome(t *testing.T) {
 	}
 }
 
-func TestOutcomeDuringCleanup(t *testing.T) {
+func TestConcurrentOutcomesDuringRun(t *testing.T) {
 	var r outcomeReceiver
-	entered, release := make(chan struct{}), make(chan struct{})
-	resume := sync.OnceFunc(func() { close(release) })
-	defer resume()
-	c, f := deliveryClient(t, fs.Config{Endpoint: r.endpoint(t), FactoryOutbox: t.TempDir(), Warn: func(string) {
-		close(entered)
-		<-release
-	}})
-	step := fs.Step{Name: "build"}
-	job := f.Job("job")
-	done := make(chan fs.Batch, 1)
-	go func() {
-		b, err := job.Codex(t.Context(), step, func(context.Context, []string) (fs.Result, error) {
-			return fs.Result{NoCollector: true}, nil
-		})
-		if err != nil {
-			t.Error(err)
+	c, f := deliveryClient(t, fs.Config{Endpoint: r.endpoint(t), FactoryOutbox: t.TempDir()})
+	job, step := f.Job("job"), fs.Step{Name: "build"}
+	var verdict string
+	b, err := job.Codex(t.Context(), step, func(ctx context.Context, _ []string) (fs.Result, error) {
+		// A watchdog can finish the attempt before the worker returns.
+		now := time.Now()
+		end, err := job.Observe(ctx, step, fs.Observation{Role: "agent", Status: "completed", StartedAt: now, EndedAt: now})
+		if err != nil || len(end.Events) != 1 || end.Events[0].Observation.Status != "completed" {
+			t.Fatal("missing watchdog end", err)
 		}
-		done <- b
-	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("worker did not reach cleanup")
-	}
-	type result struct {
-		status string
-		err    error
-	}
-	results := make(chan result, 2)
-	for _, status := range []string{"succeeded", "failed"} {
-		go func() {
-			_, err := job.Outcome(t.Context(), step, fs.Observation{Status: status})
-			results <- result{status, err}
-		}()
-	}
-	winner, other := <-results, <-results
-	if winner.err != nil {
-		winner, other = other, winner
-	}
-	if winner.err != nil || !errors.Is(other.err, fs.ErrObservationConflict) {
-		t.Fatal("expected one winner", winner, other)
-	}
-	resume()
-	if batch := <-done; len(batch.Events) != 2 || batch.Events[1].Observation.Status != "completed" {
-		t.Fatal("outcome changed worker end", batch)
+		type result struct {
+			status string
+			err    error
+		}
+		results := make(chan result, 2)
+		for _, status := range []string{"succeeded", "failed"} {
+			go func() {
+				_, err := job.Outcome(t.Context(), step, fs.Observation{Status: status})
+				results <- result{status, err}
+			}()
+		}
+		winner, other := <-results, <-results
+		if winner.err != nil {
+			winner, other = other, winner
+		}
+		if winner.err != nil || !errors.Is(other.err, fs.ErrObservationConflict) {
+			t.Fatal("expected one winner", winner, other)
+		}
+		verdict = winner.status
+		return fs.Result{}, nil
+	})
+	if err != nil || len(b.Events) != 1 || b.Events[0].Observation.Status != "running" {
+		t.Fatal("worker replaced watchdog end", err, b)
 	}
 	if err := c.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	r.check(t, winner.status, 3)
+	r.check(t, verdict, 3)
 }
 
 func TestOutcomeFinalEnds(t *testing.T) {
@@ -220,7 +208,7 @@ func TestOutcomeDisabled(t *testing.T) {
 	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, DisableFactoryAttribution: true})
 	for _, job := range []fs.Job{{}, f.Job("job")} {
 		b, err := job.Outcome(t.Context(), fs.Step{Name: "build"}, fs.Observation{Status: "succeeded"})
-		if err != nil || len(b.Events)+len(b.Evidence) != 0 {
+		if err != nil || len(b.Events) != 0 {
 			t.Fatal(b, err)
 		}
 	}
@@ -292,7 +280,7 @@ func TestOutcomeRejectedCompletion(t *testing.T) {
 		for _, e := range b.Events {
 			if e.Observation.Status == "completed" && !rejected.Load() {
 				<-ready
-				if len(b.Events)+len(b.Evidence) == 1 {
+				if len(b.Events) == 1 {
 					rejected.Store(true)
 				}
 				w.WriteHeader(400)

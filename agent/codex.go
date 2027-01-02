@@ -15,8 +15,7 @@ import (
 	"github.com/FancysauceAI/sauce-development-kit-go/internal/worker"
 )
 
-// Codex uses the local app server and discovers trusted collector hooks.
-// DisableRawEvents keeps session attribution without claiming response IDs.
+// Codex runs a turn through the local app server.
 type Codex struct {
 	Worker
 	CodexHome, Sandbox string
@@ -26,22 +25,13 @@ type Codex struct {
 	// ServiceTier applies only to the new turn.
 	ServiceTier string
 	// Config supplies Codex -c overrides as TOML values. SDK settings take precedence.
-	Config   map[string]string `json:"-"`
-	PluginID string
-	// ManagedHook is the absolute wrapper path in the system hook policy.
-	// It is mutually exclusive with PluginID. The SDK never grants hook trust.
-	ManagedHook      string
-	DisableRawEvents bool
+	Config map[string]string `json:"-"`
 }
 
 // Run sends one prompt and returns the provider result and batch.
 func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string) (Result, error) {
 	var result Result
 	w, err := a.Worker.validate()
-	if err != nil {
-		return result, err
-	}
-	schema, err := compileSchema(w.OutputSchema)
 	if err != nil {
 		return result, err
 	}
@@ -66,25 +56,19 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 			return result, errors.New("agent: unsupported Codex sandbox for read-only thread startup")
 		}
 	}
-	collector := codexCollector{job: job, home: home, plugin: a.PluginID, managed: a.ManagedHook, requireStop: !w.Ephemeral}
-	if collecting(job) && (a.PluginID != "" || a.ManagedHook != "") && !collector.valid() {
-		return result, errors.New("agent: expected a collector plugin ID or an absolute managed hook path")
-	}
 	var cleanup error
 	ctx, launch := worker.Prepare(ctx)
-	step.DeferLaunch = true
 	result.Batch, err = job.Codex(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		ctx, cancel := w.runContext(ctx)
 		defer cancel()
-		ids := fs.Result{NoCollector: true}
 		if err := os.MkdirAll(home, 0700); err != nil {
-			return ids, err
+			return fs.Result{}, err
 		}
 		env = append(env, "CODEX_HOME="+home)
 		args := []string{"app-server"}
 		for _, key := range slices.Sorted(maps.Keys(a.Config)) {
 			if key == "" || key != strings.TrimSpace(key) || strings.ContainsAny(key, "=\n\r") {
-				return ids, errors.New("agent: invalid Codex config key")
+				return fs.Result{}, errors.New("agent: invalid Codex config key")
 			}
 			if key == "analytics.enabled" || key == "check_for_update_on_startup" ||
 				(key == "model" && w.Model != "") || (key == "sandbox_mode" && threadSandbox != "") ||
@@ -107,33 +91,16 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 		} else if w.BaseURL != "" {
 			args = append(args, "-c", "openai_base_url="+strconv.Quote(w.BaseURL))
 		}
-		srv := server{sandbox: threadSandbox, turnPolicy: turnPolicy, tier: a.ServiceTier, schema: schema}
-		srv.proof = sessionProof{data: w.CollectorData, launch: launch}
-		if collecting(job) && w.Resume != "" {
-			release, err := srv.proof.beginResume(home, w.Resume)
-			if err != nil {
-				return ids, err
-			}
-			defer release()
-		}
+		srv := server{sandbox: threadSandbox, turnPolicy: turnPolicy, tier: a.ServiceTier}
 		var turnErr error
 		turnErr, cleanup = w.executeTurn(ctx, "codex", args, env, launch.Started, func(s stream) error {
 			srv.stream = s
-			return srv.turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
+			return srv.turn(w, prompt, &result)
 		})
-		if r := srv.rollout; r != nil {
-			defer r.file.Close()
-			// Wait has finished, including any final rollout writes. Never
-			// invent a response ID when the server omitted usage records.
-			if !errors.Is(cleanup, errWorkerRunning) && r.responses != nil && len(r.responses.native) == 0 && (!ids.NoCollector || job == (fs.Job{})) {
-				ids.Requests = r.requests(result.SessionID)
-			}
-		}
 		if result.Native == nil {
 			result.Native = srv.native
 		}
-		result.InstallID, result.Requests = ids.InstallID, ids.Requests
-		return ids, turnErr
+		return fs.Result{SessionID: result.SessionID}, turnErr
 	})
 	return result, withCleanup(err, cleanup)
 }
@@ -162,7 +129,7 @@ func workspacePermissions(policy map[string]any, raw json.RawMessage) error {
 	return nil
 }
 
-func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEvents bool, out *Result, ids *fs.Result) error {
+func (s *server) turn(w Worker, prompt string, out *Result) error {
 	_, err := s.request("initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "factory_agent", "version": "0.1.0"},
 		"capabilities": map[string]bool{"experimentalApi": true},
@@ -173,19 +140,6 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	if err = s.send(map[string]any{"method": "initialized", "params": struct{}{}}); err != nil {
 		return err
 	}
-	enabled := collecting(collector.job)
-	var reviewed, hooks map[string]hook
-	if enabled {
-		list, err := s.request("hooks/list", map[string]any{"cwds": []string{w.Dir}})
-		if err != nil {
-			return err
-		}
-		reviewed, err = list.required(collector)
-		if err != nil && w.RequireCollector {
-			return err
-		}
-	}
-	rawEvents = rawEvents && (reviewed != nil || collector.job == (fs.Job{}))
 	method := "thread/start"
 	params := map[string]any{"cwd": w.Dir}
 	if w.Resume != "" {
@@ -194,7 +148,6 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		params["excludeTurns"] = true
 	} else {
 		params["ephemeral"] = w.Ephemeral
-		params["experimentalRawEvents"] = rawEvents
 	}
 	if w.AppendSystemPrompt != "" {
 		params["developerInstructions"] = w.AppendSystemPrompt
@@ -246,35 +199,13 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		return errors.New("agent: unexpected Codex thread or model provider")
 	}
 	out.SessionID = thread
-	if enabled {
-		list, err := s.request("hooks/list", map[string]string{"threadId": thread})
-		if err != nil {
-			return err
-		}
-		for _, group := range list.Data {
-			for _, h := range group.Hooks {
-				if h.PluginID != "" && h.Enabled && !slices.Contains(out.Plugins, h.PluginID) {
-					out.Plugins = append(out.Plugins, h.PluginID)
-				}
-			}
-		}
-		hooks, err = list.required(collector)
-		if err != nil || !maps.Equal(reviewed, hooks) {
-			if w.RequireCollector {
-				return errors.New("agent: Codex hooks unavailable or changed during startup")
-			}
-			hooks = nil
-		}
-	}
-	if h := hooks["sessionStart"]; h.Source == "plugin" {
-		s.proof.plugin = h.PluginID
-	}
+	fs.ReportProgress(s.ctx, fs.Result{SessionID: thread})
 	input := []any{map[string]any{"type": "text", "text": prompt, "text_elements": []any{}}}
 	turnParams := map[string]any{"threadId": thread, "input": input}
 	if policy != nil {
 		turnParams["sandboxPolicy"] = policy
 	}
-	if s.schema != nil {
+	if w.OutputSchema != nil {
 		turnParams["outputSchema"] = w.OutputSchema
 	}
 	if w.Effort != "" {
@@ -282,9 +213,6 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	}
 	if s.tier != "" {
 		turnParams["serviceTierForTurn"] = s.tier
-	}
-	if w.Resume != "" && rawEvents {
-		s.rollout = openRollout(s.ctx, collector.home, thread, start.Thread.Path)
 	}
 	started, err := s.request("turn/start", turnParams)
 	if err != nil {
@@ -294,27 +222,6 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	if turn == "" {
 		return errors.New("agent: missing Codex turn ID")
 	}
-	completed := map[string]bool{}
-	responses := codexResponses{resumed: w.Resume != ""}
-	if s.rollout != nil {
-		s.rollout.turn, s.rollout.responses = turn, &responses
-	}
-	model := start.Model
-	if model == "" {
-		model = w.Model
-	}
-	var counts turnCounts
-	defer func() { out.Usage = counts.usage() }()
-	// Only the completed turn can establish the collector UUIDs. Preserve
-	// native IDs on an interrupted stream, without publishing them early.
-	defer func() {
-		if collector.job == (fs.Job{}) && ids.NoCollector {
-			ids.Requests = responses.native
-		}
-		if hooks != nil && ids.InstallID != "" && ids.NoCollector && len(responses.native) > 0 {
-			ids.SessionID, ids.Requests, ids.NoCollector = thread, responses.native, false
-		}
-	}()
 	var answer codexAnswer
 	for {
 		var f frame
@@ -332,42 +239,6 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			continue
 		}
 		switch f.Method {
-		case "hook/completed":
-			r := p.Run
-			h, ok := hooks[r.EventName]
-			if !ok || (p.TurnID != turn && !(p.TurnID == "" && r.EventName == "sessionStart")) || r.Source != h.Source || h.SourcePath != r.SourcePath || r.DisplayOrder != h.DisplayOrder {
-				continue
-			}
-			if r.Status != "completed" || (r.HandlerType != "" && r.HandlerType != "command") || r.ExecutionMode == "async" {
-				hooks = nil
-				if w.RequireCollector {
-					return errors.New("agent: Codex collector hook failed")
-				}
-				continue
-			}
-			completed[r.EventName] = true
-			if r.EventName == "sessionStart" {
-				ids.InstallID = s.proof.installation(collector.job, collector.home, thread)
-				if ids.InstallID != "" {
-					fs.ReportProgress(s.ctx, fs.Result{InstallID: ids.InstallID, SessionID: thread})
-				}
-			}
-		case "model/rerouted":
-			if p.TurnID == turn && p.ToModel != "" {
-				model = p.ToModel
-			}
-		case "rawResponse/completed":
-			if rawEvents && p.TurnID == turn {
-				responses.add(turn, p.ResponseID, p.Usage)
-				counts.raw(model, p.ResponseID, p.Usage)
-			}
-		case "thread/tokenUsage/updated":
-			if p.TurnID == turn {
-				counts.update(model, p.TokenUsage)
-				if rawEvents {
-					responses.checkpoint(p.TokenUsage)
-				}
-			}
 		case "item/completed":
 			if p.TurnID == turn {
 				answer.add(p.Item)
@@ -384,45 +255,18 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			if final.ID != turn {
 				continue
 			}
-			if s.rollout != nil {
-				s.rollout.completed = final.Status == "completed"
-			}
 			out.Native = slices.Clone(p.Turn)
 			for _, item := range final.Items {
 				answer.add(item)
 			}
 			out.Text = answer.text
-			var failure error
 			if final.Status != "completed" {
-				failure = final.Error.failure(s.retryAt)
+				return final.Error.failure(s.retryAt)
 			}
-			for event := range hooks {
-				// A failed turn may not invoke Stop. Keep any native response IDs.
-				if !completed[event] && (event != "stop" || final.Status == "completed") {
-					hooks = nil
-					if w.RequireCollector && failure == nil {
-						return errors.New("agent: missing Codex collector hook completion")
-					}
-					break
-				}
+			if raw := json.RawMessage(out.Text); json.Valid(raw) {
+				out.Output = raw
 			}
-			if hooks != nil {
-				if ids.InstallID == "" {
-					ids.InstallID = s.proof.installation(collector.job, collector.home, thread)
-				}
-				if ids.InstallID == "" && w.RequireCollector && failure == nil {
-					return errors.New("agent: unverified Codex collector session")
-				}
-				if ids.InstallID != "" {
-					ids.NoCollector = false
-					ids.SessionID = thread
-					ids.Requests = responses.requests(thread, final.Status == "completed")
-				}
-			}
-			if failure != nil {
-				return failure
-			}
-			return out.answer(s.schema, []byte(out.Text))
+			return nil
 		}
 	}
 }

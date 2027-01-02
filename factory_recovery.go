@@ -96,13 +96,12 @@ func (q *factoryQueue) releaseOwner() {
 }
 
 func (p *stepProgress) track() {
-	q := &p.job.factory.client.factory
+	q := p.q
 	if q.owner == nil {
 		return
 	}
 	start := p.start
-	start.Observation = p.linked(start.Observation)
-	open := openStep{q.endpoint, start, p.launch.LaunchID, time.Now().UTC()}
+	open := openStep{q.endpoint, start, p.launchID, time.Now().UTC()}
 	path := filepath.Join(q.owner.Name(), "open-"+p.event("finish", start.Observation).EventKey+".json")
 	if err := writeOutbox(path, open); err != nil {
 		q.fail(errOutboxWrite)

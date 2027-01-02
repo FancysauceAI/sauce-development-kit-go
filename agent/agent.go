@@ -1,6 +1,4 @@
-// Package agent runs one Claude Code or Codex turn with an optional
-// FancyTab collector. It never installs plugins or grants hook trust.
-// The job client handles factory delivery.
+// Package agent runs one Claude Code or Codex turn with optional factory delivery.
 package agent
 
 import (
@@ -12,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -21,14 +20,14 @@ import (
 
 // Worker overrides the local CLI defaults for one invocation.
 type Worker struct {
-	// Start replaces local process creation, including Claude plugin discovery.
+	// Start replaces local process creation.
 	Start func(context.Context, Command) (Process, error) `json:"-"`
 	// Resume continues an existing session. It requires persistence.
 	Resume string
 	Effort string
 	// AppendSystemPrompt augments the default instructions.
 	AppendSystemPrompt string `json:"-"`
-	// OutputSchema constrains the final answer and is validated locally.
+	// OutputSchema passes a JSON schema to the CLI.
 	OutputSchema        json.RawMessage
 	Home, Dir, Model    string
 	APIKey              string `json:"-"`
@@ -41,35 +40,23 @@ type Worker struct {
 	MCPServers map[string]map[string]any `json:"-"`
 	// Ephemeral disables session persistence.
 	Ephemeral bool
-	// RequireCollector checks the collector before prompting and verifies the session after startup.
-	RequireCollector bool
-	// CollectorData selects one collector folder name under the CLI's plugins/data.
-	CollectorData string
 }
 
 // Result keeps the provider output separate from the batch. Only Batch is
 // suitable for ingestion, including when the call returns an error.
 type Result struct {
-	// Output contains only validated structured answers.
+	// Output holds Claude structured output or the final answer if it is valid JSON.
 	Output json.RawMessage
-	// Usage is keyed by the model that served each request in this turn.
-	Usage map[string]Usage
-
 	// Text is the final answer, excluding progress messages.
 	Text      string
 	SessionID string
-	InstallID string
-	Requests  []fs.Request
-	// Plugins lists Claude plugin names or Codex plugin IDs with enabled hooks.
-	Plugins []string
-	Native  json.RawMessage
-	Batch   fs.Batch
+	Native    json.RawMessage
+	Batch     fs.Batch
 }
 
+var sessionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$`)
+
 func (w Worker) validate() (Worker, error) {
-	if w.CollectorData != "" && (!collectorData.MatchString(w.CollectorData) || !filepath.IsLocal(w.CollectorData)) {
-		return w, errors.New("agent: expected a collector folder name under plugins/data")
-	}
 	if w.Resume != "" && (w.Ephemeral || !sessionName.MatchString(w.Resume) || !filepath.IsLocal(w.Resume)) {
 		return w, errors.New("agent: resume requires a persistent session ID")
 	}
@@ -182,6 +169,3 @@ func (s stream) read(dst any) (json.RawMessage, error) {
 	}
 	return raw, nil
 }
-
-// A zero job still collects usage, without joining an enclosing factory step.
-func collecting(job fs.Job) bool { return job == (fs.Job{}) || job.FactoryAttributionEnabled() }

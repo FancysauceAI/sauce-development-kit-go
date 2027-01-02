@@ -43,7 +43,7 @@ func TestOutboxChild(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	if mode != "recover" {
-		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: "install"})
+		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -83,7 +83,7 @@ func TestOutboxChild(t *testing.T) {
 					if _, err := job.Observe(ctx, watch, obs); err != nil {
 						t.Fatal(err)
 					}
-					ReportProgress(ctx, Result{Requests: []Request{{TurnID: "turn", ResponseID: "response"}}})
+					ReportProgress(ctx, Result{SessionID: "late"})
 					if err := c.ForceFlush(ctx); err != nil {
 						t.Fatal(err)
 					}
@@ -92,7 +92,7 @@ func TestOutboxChild(t *testing.T) {
 					// Stop at the same save boundary used by enqueue, before it
 					// unlinks the open record. No timing or polling race.
 					p := ctx.Value(progressKey{}).(*stepProgress)
-					obs := p.linked(p.start.Observation)
+					obs := p.start.Observation
 					obs.Status, obs.EndedAt = "failed", time.Now().UTC()
 					end := p.event("finish", obs)
 					if err := c.factory.save(&queuedRun{Batch: Batch{Events: []Event{end}}, file: finalPath(p.open)}); err != nil {

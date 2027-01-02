@@ -7,8 +7,8 @@ import (
 )
 
 // Outcome queues a verdict for a completed attempt. Supply Status (succeeded,
-// failed or cancelled) and optionally EndedAt. Role, StartedAt and Links
-// are ignored. The receiver merges the worker's timing and session links.
+// failed or cancelled) and optionally EndedAt. Role, StartedAt, SessionID and Links
+// are ignored. The receiver merges the worker's timing and session ID.
 // Use the same Step on replay, including its parent and handoff.
 func (j Job) Outcome(ctx context.Context, step Step, in Observation) (Batch, error) {
 	if j == (Job{}) {
@@ -48,7 +48,7 @@ func (j Job) Outcome(ctx context.Context, step Step, in Observation) (Batch, err
 	event := Event{Scope: scope, Version: 2, Observation: obs, EventKey: observationKey(scope, obs, "outcome")}
 	batch := Batch{Events: []Event{event}}
 	// An outcome never owns the open step or its final batch.
-	q.enqueue(batch, false, "", nil)
+	q.enqueue(batch, "", nil)
 	return batch, nil
 }
 

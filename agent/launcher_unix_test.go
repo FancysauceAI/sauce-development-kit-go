@@ -56,7 +56,7 @@ func TestSandboxLauncher(t *testing.T) {
 				}
 				return p, nil
 			}
-			out, err := (Claude{Worker: w}).Run(ctx, testJob(t, "", nil), step, "hello")
+			out, err := (Claude{Worker: w}).Run(ctx, testJob(t, nil), step, "hello")
 			status := "cancelled"
 			switch mode {
 			case "success", "cancel during stop":
@@ -83,7 +83,11 @@ func TestSandboxLauncher(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if len(out.Batch.Events) != 2 || out.Batch.Events[1].Observation.Status != status || (mode == "start failure" && stopped != 0) || (mode != "start failure" && stopped != 1) {
+			count := 2
+			if status == "completed" {
+				count = 3
+			}
+			if len(out.Batch.Events) != count || out.Batch.Events[count-1].Observation.Status != status || (mode == "start failure" && stopped != 0) || (mode != "start failure" && stopped != 1) {
 				t.Fatal("unexpected lifecycle", stopped, err)
 			}
 		})

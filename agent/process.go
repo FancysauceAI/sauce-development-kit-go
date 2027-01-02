@@ -87,11 +87,6 @@ func localStopError(err error, exited <-chan struct{}) error {
 	return err
 }
 
-func (w Worker) execute(ctx context.Context, binary string, args, env []string, run func(stream) error) error {
-	turn, cleanup := w.executeTurn(ctx, binary, args, env, nil, run)
-	return withCleanup(turn, cleanup)
-}
-
 func withCleanup(turn, cleanup error) error {
 	if cleanup != nil {
 		return errors.Join(turn, cleanup)

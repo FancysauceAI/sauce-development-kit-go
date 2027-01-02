@@ -27,7 +27,7 @@ func TestObserveRestart(t *testing.T) {
 		t.Helper()
 		c, f := deliveryClient(t, fs.Config{Endpoint: endpoint})
 		b, err := f.Job("run").Observe(t.Context(), step, in)
-		if err != nil || len(b.Events) != 1 || len(b.Evidence) != 0 {
+		if err != nil || len(b.Events) != 1 {
 			t.Fatal(err)
 		}
 		if err := c.Shutdown(t.Context()); err != nil {
@@ -105,7 +105,7 @@ func TestObserveCrashedAgent(t *testing.T) {
 	_, next := deliveryClient(t, fs.Config{Endpoint: endpoint})
 	obs.Status, obs.EndedAt = "failed", obs.StartedAt.Add(time.Second)
 	b, err := next.Job("run").Observe(t.Context(), step, obs)
-	if err != nil || len(b.Events) != 1 || !reflect.DeepEqual(b.Events[0].Observation, obs) || len(b.Evidence) > 0 {
+	if err != nil || len(b.Events) != 1 || !reflect.DeepEqual(b.Events[0].Observation, obs) {
 		t.Fatal("wrong recovered step", err)
 	}
 }

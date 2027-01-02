@@ -9,8 +9,7 @@ import (
 type key struct{}
 
 type Launch struct {
-	Started   func(time.Time)
-	Ambiguous []string
+	Started func(time.Time)
 }
 
 func Prepare(ctx context.Context) (context.Context, *Launch) {

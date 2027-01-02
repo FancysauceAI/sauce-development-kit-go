@@ -166,7 +166,7 @@ func TestKilledStepAndLiveOwner(t *testing.T) {
 		t.Fatal("recovery changed the normal finish key")
 	}
 	o := end.Observation
-	if o.EndedAt.Before(o.StartedAt) || o.EndedAt.After(killed) || len(o.Links) != 2 || o.Links[0].Kind != "handoff" || o.Links[1].ID != "thread" {
+	if o.EndedAt.Before(o.StartedAt) || o.EndedAt.After(killed) || len(o.Links) != 1 || o.Links[0].Kind != "handoff" || o.SessionID != "thread" {
 		t.Fatal("lost progress or incorrect end time")
 	}
 	step := fs.Step{Name: "build", LaunchID: "launch-dead"}

@@ -46,7 +46,7 @@ func main() {
 
 	factory, err := client.Factory(fancysauce.Deployment{
 		TenantID: "tenant-a", Host: "pool-1",
-		Namespace: "pool-1", InstallID: "install-1",
+		Namespace: "pool-1",
 	})
 	if err != nil {
 		log.Print(err)
@@ -64,16 +64,12 @@ func main() {
 	}
 }
 
-func buildWorker(context.Context, []string) (fancysauce.Result, error) {
-	return fancysauce.Result{
-		SessionID: "session-a",
-		Requests:  []fancysauce.Request{{RequestID: "req-b"}},
-	}, nil
+func buildWorker(ctx context.Context, _ []string) (fancysauce.Result, error) {
+	result := fancysauce.Result{SessionID: "session-a"}
+	fancysauce.ReportProgress(ctx, result)
+	return result, nil
 }
 
 func reviewWorker(context.Context, []string) (fancysauce.Result, error) {
-	return fancysauce.Result{
-		SessionID: "thread-c",
-		Requests:  []fancysauce.Request{{TurnID: "turn-c", ResponseID: "resp-c"}},
-	}, nil
+	return fancysauce.Result{SessionID: "thread-c"}, nil
 }

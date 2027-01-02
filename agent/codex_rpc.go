@@ -8,9 +8,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/santhosh-tekuri/jsonschema/v6"
 )
+
+type codexReply struct {
+	Config *struct {
+		Servers   map[string]json.RawMessage `json:"mcp_servers"`
+		Workspace json.RawMessage            `json:"sandbox_workspace_write"`
+	}
+	ModelProvider string
+	Thread, Turn  struct{ ID string }
+}
 
 type frame struct {
 	ID     json.RawMessage
@@ -18,12 +25,10 @@ type frame struct {
 	Error  json.RawMessage
 	Result *codexReply
 	Params struct {
-		ThreadID, TurnID, ResponseID string
-		Run                          hook
-		Turn, Usage, TokenUsage      json.RawMessage
-		Item                         codexItem
-		ToModel                      string
-		RateLimits                   struct{ Primary, Secondary *rateWindow }
+		ThreadID, TurnID string
+		Turn             json.RawMessage
+		Item             codexItem
+		RateLimits       struct{ Primary, Secondary *rateWindow }
 	}
 }
 
@@ -33,10 +38,7 @@ type rateWindow struct {
 	ResetsAt    int64
 }
 type server struct {
-	rollout *rollout
-	schema  *jsonschema.Schema
 	tier    string
-	proof   sessionProof
 	native  json.RawMessage
 	retryAt time.Time
 	stream
@@ -60,7 +62,7 @@ func (s *server) request(method string, params any) (*codexReply, error) {
 			return nil, err
 		}
 		if f.ID == nil {
-			if method == "turn/start" || f.Method == "hook/completed" {
+			if method == "turn/start" {
 				s.buffered += size
 				if s.buffered > maxFrame || len(s.early) >= 128 {
 					return nil, errors.New("agent: excessive early Codex notifications")
@@ -68,9 +70,6 @@ func (s *server) request(method string, params any) (*codexReply, error) {
 				s.early = append(s.early, f)
 			}
 			continue
-		}
-		if string(f.ID) == strconv.Itoa(s.sequence) && method == "hooks/list" && f.Error != nil {
-			return &codexReply{}, nil
 		}
 		if string(f.ID) == strconv.Itoa(s.sequence) && f.Error != nil {
 			s.native = slices.Clone(s.lines.Bytes())
