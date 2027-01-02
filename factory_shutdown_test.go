@@ -26,7 +26,7 @@ func TestFactoryShutdownWarning(t *testing.T) {
 			<-release
 			return &http.Response{StatusCode: 403, Body: http.NoBody}, nil
 		}
-		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: "install"})
+		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -50,7 +50,7 @@ func TestFactoryShutdownWarning(t *testing.T) {
 		default:
 			t.Error("missing interruption warning before Shutdown returned")
 		}
-		if len(receipts) != 3 {
+		if len(receipts) != 2 {
 			t.Fatalf("got %d shutdown receipts", len(receipts))
 		}
 		close(receipts)
@@ -79,12 +79,12 @@ func TestFactoryShutdownOutageReceipts(t *testing.T) {
 		c.factory.send = func(context.Context, string, []byte, bool) (*http.Response, error) {
 			return &http.Response{StatusCode: 503, Body: http.NoBody}, nil
 		}
-		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: "install"})
+		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		b, err := f.Job("job").Claude(t.Context(), Step{Name: "build"}, func(context.Context, []string) (Result, error) {
-			return Result{SessionID: "session", Requests: []Request{{RequestID: "a"}, {RequestID: "b"}, {RequestID: "c"}, {RequestID: "d"}}}, nil
+			return Result{SessionID: "session"}, nil
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -97,9 +97,6 @@ func TestFactoryShutdownOutageReceipts(t *testing.T) {
 		}
 		want := map[string]bool{}
 		for _, e := range b.Events {
-			want[e.EventKey] = true
-		}
-		for _, e := range b.Evidence {
 			want[e.EventKey] = true
 		}
 		close(receipts)
@@ -121,7 +118,7 @@ func TestFactoryShutdownWaitsForLastReceipt(t *testing.T) {
 		n := 0
 		c, err := Init(Config{APIKey: "fs_test", Name: "scheduler", FactoryReceipt: func(FactoryReceipt) {
 			n++
-			if n == 3 {
+			if n == 2 {
 				close(entered)
 				<-release
 			}
@@ -132,7 +129,7 @@ func TestFactoryShutdownWaitsForLastReceipt(t *testing.T) {
 		c.factory.send = func(context.Context, string, []byte, bool) (*http.Response, error) {
 			return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
 		}
-		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: "install"})
+		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
 		if err != nil {
 			t.Fatal(err)
 		}

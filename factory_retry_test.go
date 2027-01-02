@@ -53,7 +53,7 @@ func TestFactoryRecovery(t *testing.T) {
 			}
 			return w.Result(), nil
 		}
-		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: "install"})
+		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
 		if err != nil {
 			t.Fatal(err)
 		}

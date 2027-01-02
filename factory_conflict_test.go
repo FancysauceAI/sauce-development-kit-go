@@ -25,8 +25,8 @@ func TestFactoryRepeatedIdentity(t *testing.T) {
 			<-release
 		case 2, 3:
 			want := 6 - int(calls.Load())
-			if len(b.Events) != want || b.Events[0].Observation.Attempt != 1 || len(b.Evidence) != 2 {
-				t.Errorf("wanted %d events starting with attempt one and both evidence records", want)
+			if len(b.Events) != want || b.Events[0].Observation.Attempt != 1 {
+				t.Errorf("wanted %d events starting with attempt one", want)
 				w.WriteHeader(403)
 				return
 			}
@@ -34,7 +34,7 @@ func TestFactoryRepeatedIdentity(t *testing.T) {
 			fmt.Fprintf(w, `{"conflicts":[{"integrationId":"scheduler","host":"worker","jobId":"job","eventKey":%q,"recordType":"event"}]}`, b.Events[0].EventKey)
 			return
 		case 4:
-			if len(b.Events) != 2 || b.Events[0].Observation.Status != "completed" || b.Events[1].Observation.Status != "completed" || len(b.Evidence) != 2 {
+			if len(b.Events) != 2 || b.Events[0].Observation.Status != "completed" || b.Events[1].Observation.Status != "completed" {
 				t.Error("second conflict should remove the remaining event only")
 			}
 		}
@@ -73,7 +73,7 @@ func TestFactoryUnmatchedConflict(t *testing.T) {
 		fmt.Fprintf(w, `{"conflicts":[
 			{"integrationId":"scheduler","host":"worker","jobId":"other","eventKey":%q,"recordType":"event"},
 			{"integrationId":"scheduler","host":"worker","jobId":"job","eventKey":%q,"recordType":"event"}]}`,
-			b.Events[0].EventKey, b.Evidence[0].EventKey)
+			b.Events[0].EventKey, "unknown")
 	})
 	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint})
 	runStep(t, f, "job")
@@ -89,16 +89,16 @@ func TestFactoryUnmatchedConflict(t *testing.T) {
 func TestFactoryOversizedRecord(t *testing.T) {
 	var warned, accepted atomic.Bool
 	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
-		if len(b.Events) > 0 {
+		if b.Events[0].Observation.Status == "running" {
 			w.WriteHeader(413)
 			return
 		}
-		accepted.Store(len(b.Evidence) == 1)
+		accepted.Store(len(b.Events) == 1 && b.Events[0].Observation.Status == "completed")
 		w.WriteHeader(204)
 	})
 	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, Warn: func(string) { warned.Store(true) }})
 	runStep(t, f, "job")
 	if err := c.Shutdown(t.Context()); err == nil || !warned.Load() || !accepted.Load() {
-		t.Fatal("expected a reported oversized event and accepted evidence", err)
+		t.Fatal("expected a reported oversized event and accepted completion", err)
 	}
 }

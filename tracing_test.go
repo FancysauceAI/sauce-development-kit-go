@@ -147,7 +147,7 @@ func TestFactoryLifetimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := c.Factory(Deployment{TenantID: "tenant", Host: "host", Namespace: "ns", InstallID: "install"})
+	f, err := c.Factory(Deployment{TenantID: "tenant", Host: "host", Namespace: "ns"})
 	if err != nil {
 		t.Fatal(err)
 	}

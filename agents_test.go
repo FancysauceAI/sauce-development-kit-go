@@ -27,7 +27,7 @@ func client(t *testing.T, host string) *fs.Factory {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sdk.Shutdown(context.Background()) })
-	c, err := sdk.Factory(fs.Deployment{TenantID: "tenant-a", Host: host, Namespace: "pool-1", InstallID: "install-1"})
+	c, err := sdk.Factory(fs.Deployment{TenantID: "tenant-a", Host: host, Namespace: "pool-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,8 +55,8 @@ func TestDeliveryParity(t *testing.T) {
 		err     error
 	}{
 		{job.Claude, "build", 1, "6384ae4bff653e9a0da658d2aaadfbb0ca12cdb3fdafed1b943844a50bcadd9e", fs.Result{SessionID: "session-a"}, failed},
-		{job.Claude, "build", 2, "57bc31028a4aca3b29f27abac09fc2877717963b1ae9e5dafd338b36c5afcba5", fs.Result{SessionID: "session-a", Requests: []fs.Request{{RequestID: "req-b"}}}, nil},
-		{job.Codex, "review", 1, "6a6380e25c89efe51fc87c924341ee6d66da1b5745ef78e75cdf162343c28d94", fs.Result{SessionID: "thread-c", Requests: []fs.Request{{TurnID: "turn-c", ResponseID: "resp-c"}}}, nil},
+		{job.Claude, "build", 2, "57bc31028a4aca3b29f27abac09fc2877717963b1ae9e5dafd338b36c5afcba5", fs.Result{SessionID: "session-a"}, nil},
+		{job.Codex, "review", 1, "6a6380e25c89efe51fc87c924341ee6d66da1b5745ef78e75cdf162343c28d94", fs.Result{SessionID: "thread-c"}, nil},
 	}
 	var got fs.Batch
 	for i, c := range cases {
@@ -74,7 +74,6 @@ func TestDeliveryParity(t *testing.T) {
 		e.Observation.StartedAt = time.Time{}
 		e.Observation.EndedAt = time.Time{}
 		got.Events = append(got.Events, e)
-		got.Evidence = append(got.Evidence, batch.Evidence...)
 	}
 	actual, err := json.Marshal(got)
 	if err != nil {
@@ -92,7 +91,7 @@ func TestCallerOwnsExecution(t *testing.T) {
 	calls := 0
 	ctx := t.Context()
 	var launches []string
-	for _, attempt := range []int{3, 1, 1} {
+	for _, attempt := range []int{3, 1, 2} {
 		batch, err := job.Claude(ctx, fs.Step{Name: "build", Visit: 2, Attempt: attempt}, func(received context.Context, env []string) (fs.Result, error) {
 			calls++
 			if received.Done() != ctx.Done() || len(env) != 5 || !slices.Contains(env, "SOUS_RUN_ID=job-42") ||
@@ -106,14 +105,14 @@ func TestCallerOwnsExecution(t *testing.T) {
 					launches = append(launches, id)
 				}
 			}
-			return fs.Result{SessionID: "session-a", Requests: []fs.Request{{RequestID: "req-a"}, {RequestID: "req-a"}, {TurnID: "t", ResponseID: "r"}, {RequestID: "req-b"}}}, nil
+			return fs.Result{SessionID: "session-a"}, nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		entry := batch.Evidence[0]
-		if len(batch.Evidence) != 3 || entry.StepID != "build/2" || entry.Attempt != attempt || entry.LaunchID != launches[calls-1] || !strings.HasPrefix(entry.Host, "sc-host-sha256-") {
-			t.Fatalf("bad evidence: %+v", batch)
+		entry := batch.Events[1]
+		if entry.Observation.StepID != "build/2" || entry.Observation.Attempt != attempt || entry.Observation.SessionID != "session-a" || len(launches) != calls || launches[calls-1] == "" || !strings.HasPrefix(entry.Host, "sc-host-sha256-") {
+			t.Fatalf("bad step: %+v", batch)
 		}
 	}
 	if calls != 3 || launches[0] == launches[1] || launches[1] == launches[2] {
@@ -121,15 +120,12 @@ func TestCallerOwnsExecution(t *testing.T) {
 	}
 }
 
-func TestOnlyExactProviderIDs(t *testing.T) {
+func TestCancelledSession(t *testing.T) {
 	job := client(t, "pool-1").Job("job-42")
-	for _, r := range []fs.Result{
-		{SessionID: "thread-only"},
-		{Requests: []fs.Request{{TurnID: "t", ResponseID: "r"}}},
-		{SessionID: "thread", Requests: []fs.Request{{ResponseID: "r"}, {TurnID: "t"}, {TurnID: "t", ResponseID: "r", RequestID: "q"}, {TurnID: "t", ResponseID: "not an identifier"}}},
-	} {
-		b, err := job.Codex(t.Context(), fs.Step{Name: "review"}, func(context.Context, []string) (fs.Result, error) { return r, context.Canceled })
-		if err != context.Canceled || len(b.Evidence) != 1 || b.Events[1].Observation.Status != "cancelled" {
+	for i, tc := range []struct{ reported, want string }{{"", ""}, {"not an identifier", ""}, {"thread", "thread"}} {
+		r := fs.Result{SessionID: tc.reported}
+		b, err := job.Codex(t.Context(), fs.Step{Name: "review", Attempt: i + 1}, func(context.Context, []string) (fs.Result, error) { return r, context.Canceled })
+		if err != context.Canceled || b.Events[1].Observation.Status != "cancelled" || b.Events[1].Observation.SessionID != tc.want {
 			t.Fatalf("unexpected claim %+v err %v", b, err)
 		}
 	}
@@ -150,75 +146,5 @@ func TestInvalidInputNeverStartsWorker(t *testing.T) {
 	cancel()
 	if _, err := job.Codex(ctx, fs.Step{Name: "review"}, worker); err != context.Canceled {
 		t.Fatal(err)
-	}
-}
-
-func TestCodexEventUUID(t *testing.T) {
-	const uuid = "4ceb4b67-6715-5b3e-f497-cb440068e1b8"
-	job := client(t, "worker").Job("job")
-	run := func(event string) fs.Batch {
-		t.Helper()
-		b, err := job.Codex(t.Context(), fs.Step{Name: "review"}, func(context.Context, []string) (fs.Result, error) {
-			req := fs.Request{TurnID: "turn", ResponseID: "response", EventUUID: event}
-			return fs.Result{SessionID: "thread", Requests: []fs.Request{req, req}}, nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return b
-	}
-	with, without := run(uuid), run("")
-	if len(with.Evidence) != 2 || len(without.Evidence) != 2 || with.Evidence[1].EventKey != without.Evidence[1].EventKey {
-		t.Fatal("bridge must not change native identity or duplicate evidence")
-	}
-	data, err := json.Marshal(with)
-	if err != nil || strings.Count(string(data), `"eventUuid":"`+uuid+`"`) != 1 {
-		t.Fatal("missing eventUuid", err)
-	}
-	if len(run("invalid").Evidence) != 1 {
-		t.Fatal("accepted malformed UUID")
-	}
-	b, err := job.Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
-		return fs.Result{SessionID: "session", Requests: []fs.Request{{RequestID: "request", EventUUID: uuid}}}, nil
-	})
-	if err != nil || len(b.Evidence) != 1 {
-		t.Fatal("accepted Codex evidence for Claude", err)
-	}
-}
-
-func TestCollectorWarningCanFlushStep(t *testing.T) {
-	stored := make(chan struct{}, 1)
-	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		stored <- struct{}{}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer receiver.Close()
-	var sdk *fs.Client
-	warned := false
-	warn := func(string) {
-		warned = true
-		if err := sdk.ForceFlush(t.Context()); err != nil {
-			t.Error(err)
-		}
-		select {
-		case <-stored:
-		default:
-			t.Error("collector warning preceded step delivery after flush")
-		}
-	}
-	sdk, err := fs.Init(fs.Config{APIKey: "fs_test", Name: "scheduler", Endpoint: receiver.URL, Warn: warn})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sdk.Shutdown(t.Context())
-	f, err := sdk.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
-		return fs.Result{}, nil
-	})
-	if err != nil || !warned {
-		t.Fatal("expected collector warning", err)
 	}
 }

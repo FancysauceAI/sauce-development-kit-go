@@ -4,8 +4,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
+	"time"
 )
+
+type codexReply struct {
+	Config *struct {
+		Servers   map[string]json.RawMessage `json:"mcp_servers"`
+		Workspace json.RawMessage            `json:"sandbox_workspace_write"`
+	}
+	ModelProvider string
+	Thread, Turn  struct{ ID string }
+}
 
 type frame struct {
 	ID     json.RawMessage
@@ -13,19 +25,28 @@ type frame struct {
 	Error  json.RawMessage
 	Result *codexReply
 	Params struct {
-		ThreadID, TurnID, ResponseID string
-		Run                          hook
-		Turn, Usage, TokenUsage      json.RawMessage
-		Item                         struct{ Type, Text string }
+		ThreadID, TurnID string
+		Turn             json.RawMessage
+		Item             codexItem
+		RateLimits       struct{ Primary, Secondary *rateWindow }
 	}
 }
 
+type codexItem struct{ Type, Text, Phase string }
+type rateWindow struct {
+	UsedPercent int
+	ResetsAt    int64
+}
 type server struct {
+	tier    string
+	native  json.RawMessage
+	retryAt time.Time
 	stream
-	sequence int
-	early    []frame
-	buffered int
-	sandbox  string
+	sequence   int
+	early      []frame
+	buffered   int
+	sandbox    string
+	turnPolicy string
 }
 
 func (s *server) request(method string, params any) (*codexReply, error) {
@@ -41,7 +62,7 @@ func (s *server) request(method string, params any) (*codexReply, error) {
 			return nil, err
 		}
 		if f.ID == nil {
-			if method == "turn/start" || f.Method == "hook/completed" {
+			if method == "turn/start" {
 				s.buffered += size
 				if s.buffered > maxFrame || len(s.early) >= 128 {
 					return nil, errors.New("agent: excessive early Codex notifications")
@@ -50,8 +71,19 @@ func (s *server) request(method string, params any) (*codexReply, error) {
 			}
 			continue
 		}
-		if string(f.ID) == strconv.Itoa(s.sequence) && method == "hooks/list" && f.Error != nil {
-			return &codexReply{}, nil
+		if string(f.ID) == strconv.Itoa(s.sequence) && f.Error != nil {
+			s.native = slices.Clone(s.lines.Bytes())
+			var e struct {
+				Code    int
+				Message string
+			}
+			if json.Unmarshal(f.Error, &e) == nil {
+				kind := Other
+				if method == "thread/resume" && e.Code == -32600 && strings.HasPrefix(e.Message, "no rollout found for thread id ") {
+					kind = SessionNotFound
+				}
+				return nil, &TurnError{Kind: kind, Message: e.Message}
+			}
 		}
 		if string(f.ID) != strconv.Itoa(s.sequence) || f.Method != "" || f.Error != nil || f.Result == nil {
 			return nil, fmt.Errorf("agent: Codex rejected %s", method)
@@ -65,6 +97,14 @@ func (s *server) next(f *frame) (int, error) {
 	for {
 		*f = frame{}
 		raw, err := s.read(f)
+		if err == nil && f.Method == "account/rateLimits/updated" {
+			s.retryAt = time.Time{}
+			for _, window := range []*rateWindow{f.Params.RateLimits.Primary, f.Params.RateLimits.Secondary} {
+				if window != nil && window.UsedPercent >= 100 && window.ResetsAt > 0 && window.ResetsAt > s.retryAt.Unix() {
+					s.retryAt = time.Unix(window.ResetsAt, 0).UTC()
+				}
+			}
+		}
 		if err != nil || f.ID == nil || f.Method == "" {
 			return len(raw), err
 		}

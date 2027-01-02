@@ -18,6 +18,19 @@ import (
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
 )
 
+// Platforms without directory locks keep using the flat outbox.
+func batchDir(t *testing.T, dir string) string {
+	t.Helper()
+	dirs, err := filepath.Glob(filepath.Join(dir, ".client-*"))
+	if err != nil || len(dirs) > 1 {
+		t.Fatal("unexpected outbox owners", err)
+	}
+	if len(dirs) == 1 {
+		return dirs[0]
+	}
+	return dir
+}
+
 func TestFactoryOutboxRestart(t *testing.T) {
 	for _, status := range []int{401, 403} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
@@ -34,15 +47,13 @@ func TestFactoryOutboxRestart(t *testing.T) {
 			})
 			cfg := fs.Config{Endpoint: endpoint, FactoryOutbox: dir, Warn: func(string) { warned.Store(true) }}
 			c, f := deliveryClient(t, cfg)
-			if _, err := os.Stat(dir); !os.IsNotExist(err) {
-				t.Fatal("outbox created before first run")
-			}
+			pending := batchDir(t, dir)
 			runStep(t, f, "first")
 			info, err := os.Stat(dir)
 			if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0700) {
 				t.Fatal("expected private outbox", err)
 			}
-			files, err := os.ReadDir(dir)
+			files, err := os.ReadDir(pending)
 			if err != nil || len(files) != 2 {
 				t.Fatal("missing batch on return", err)
 			}
@@ -50,7 +61,7 @@ func TestFactoryOutboxRestart(t *testing.T) {
 			if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 				t.Fatal("expected private file", err)
 			}
-			data, err := os.ReadFile(filepath.Join(dir, files[0].Name()))
+			data, err := os.ReadFile(filepath.Join(pending, files[0].Name()))
 			if err != nil || bytes.Contains(data, []byte("fs_test_delivery")) || !bytes.Contains(data, []byte(endpoint)) {
 				t.Fatal("invalid persisted batch", err)
 			}
@@ -58,7 +69,7 @@ func TestFactoryOutboxRestart(t *testing.T) {
 			if err := c.ForceFlush(t.Context()); !errors.As(err, &failure) || failure.StatusCode != status || !warned.Load() {
 				t.Fatalf("expected HTTP %d and warning, got %v", status, err)
 			}
-			second, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "another", Namespace: "pool", InstallID: "install"})
+			second, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "another", Namespace: "pool"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,8 +111,8 @@ func TestFactoryPartialRestart(t *testing.T) {
 		case 2:
 			w.WriteHeader(403)
 		default:
-			if len(b.Events) != 1 || b.Events[0].Observation.Status != "completed" || len(b.Evidence) != 1 {
-				t.Error("replayed a dropped event or lost evidence")
+			if len(b.Events) != 1 || b.Events[0].Observation.Status != "completed" {
+				t.Error("replayed a dropped event or lost completion")
 			}
 			w.WriteHeader(204)
 		}
@@ -157,19 +168,20 @@ func TestFactoryInterruptedRetry(t *testing.T) {
 }
 
 func TestFactoryOutboxWriteFailure(t *testing.T) {
-	var sent, warned atomic.Bool
+	var sent atomic.Bool
+	var warnings atomic.Int32
 	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
 		sent.Store(true)
 		w.WriteHeader(204)
 	})
 	dir := filepath.Join(t.TempDir(), "outbox")
-	cfg := fs.Config{Endpoint: endpoint, FactoryOutbox: dir, Warn: func(string) { warned.Store(true) }}
-	c, f := deliveryClient(t, cfg)
+	cfg := fs.Config{Endpoint: endpoint, FactoryOutbox: dir, Warn: func(string) { warnings.Add(1) }}
 	if err := os.WriteFile(dir, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	c, f := deliveryClient(t, cfg)
 	runStep(t, f, "job")
-	if err := c.Shutdown(t.Context()); err == nil || !sent.Load() || !warned.Load() {
+	if err := c.Shutdown(t.Context()); err == nil || !sent.Load() || warnings.Load() != 1 {
 		t.Fatal("expected memory fallback and disk error", err)
 	}
 }

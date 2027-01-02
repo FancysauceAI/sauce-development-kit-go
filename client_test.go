@@ -26,7 +26,7 @@ func TestInitAndFactoryDelivery(t *testing.T) {
 		}
 		raw, err := io.ReadAll(r.Body)
 		var got fs.Batch
-		if err != nil || json.Unmarshal(raw, &got) != nil || strings.Contains(string(raw), apiKey) || len(got.Events) != 2 || len(got.Evidence) != 2 || got.Events[0].IntegrationID != "scheduler" {
+		if err != nil || json.Unmarshal(raw, &got) != nil || strings.Contains(string(raw), apiKey) || len(got.Events) != 2 || got.Events[0].IntegrationID != "scheduler" {
 			t.Error("unexpected batch")
 		}
 		if n == 1 {
@@ -45,7 +45,7 @@ func TestInitAndFactoryDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deploy := fs.Deployment{TenantID: "tenant-a", Host: "worker", Namespace: "pool", InstallID: "install-1"}
+	deploy := fs.Deployment{TenantID: "tenant-a", Host: "worker", Namespace: "pool"}
 	factory, err := sdk.Factory(deploy)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestInitAndFactoryDelivery(t *testing.T) {
 		if strings.Contains(strings.Join(env, "\n"), apiKey) {
 			t.Fatal("worker received SDK key")
 		}
-		return fs.Result{SessionID: "session-a", Requests: []fs.Request{{RequestID: "req-a"}}}, nil
+		return fs.Result{SessionID: "session-a"}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +88,7 @@ func TestInitValidatesConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := fs.Deployment{TenantID: "tenant-a", Host: "worker", Namespace: "pool", InstallID: "install-1"}
+	d := fs.Deployment{TenantID: "tenant-a", Host: "worker", Namespace: "pool"}
 	if _, err := sdk.Factory(d); err == nil {
 		t.Error("missing integration")
 	}
@@ -120,13 +120,13 @@ func TestDisableFactoryAttribution(t *testing.T) {
 		if env != nil || ctx != t.Context() {
 			t.Fatal("worker received factory metadata or a different context")
 		}
-		return fs.Result{SessionID: "session", Requests: []fs.Request{{RequestID: "req"}}}, context.DeadlineExceeded
+		return fs.Result{SessionID: "session"}, context.DeadlineExceeded
 	}
 	err = f.Run("", func(j fs.Job) error {
 		expired = j
 		for _, run := range []func(context.Context, fs.Step, fs.Invoke) (fs.Batch, error){j.Claude, j.Codex} {
 			b, err := run(t.Context(), fs.Step{}, invoke)
-			if err != context.DeadlineExceeded || len(b.Events)+len(b.Evidence) != 0 {
+			if err != context.DeadlineExceeded || len(b.Events) != 0 {
 				t.Fatalf("unexpected batch %v or error %v", b, err)
 			}
 		}

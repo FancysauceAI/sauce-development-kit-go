@@ -1,6 +1,4 @@
-// Package agent runs one Claude Code or Codex turn with an optional
-// FancyTab collector. It never installs plugins or grants trust.
-// The job client handles factory delivery.
+// Package agent runs one Claude Code or Codex turn with optional factory delivery.
 package agent
 
 import (
@@ -8,12 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -23,6 +20,15 @@ import (
 
 // Worker overrides the local CLI defaults for one invocation.
 type Worker struct {
+	// Start replaces local process creation.
+	Start func(context.Context, Command) (Process, error) `json:"-"`
+	// Resume continues an existing session. It requires persistence.
+	Resume string
+	Effort string
+	// AppendSystemPrompt augments the default instructions.
+	AppendSystemPrompt string `json:"-"`
+	// OutputSchema passes a JSON schema to the CLI.
+	OutputSchema        json.RawMessage
 	Home, Dir, Model    string
 	APIKey              string `json:"-"`
 	BaseURL, Executable string
@@ -34,22 +40,29 @@ type Worker struct {
 	MCPServers map[string]map[string]any `json:"-"`
 	// Ephemeral disables session persistence.
 	Ephemeral bool
-	// RequireCollector checks the collector before prompting and verifies the session after startup.
-	RequireCollector bool
 }
 
 // Result keeps the provider output separate from the batch. Only Batch is
 // suitable for ingestion, including when the call returns an error.
 type Result struct {
+	// Output holds Claude structured output or the final answer if it is valid JSON.
+	Output json.RawMessage
+	// Text is the final answer, excluding progress messages.
 	Text      string
 	SessionID string
-	// Plugins lists Claude plugin names or Codex plugin IDs with enabled hooks.
-	Plugins []string
-	Native  json.RawMessage
-	Batch   fs.Batch
+	Native    json.RawMessage
+	Batch     fs.Batch
 }
 
+var sessionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$`)
+
 func (w Worker) validate() (Worker, error) {
+	if w.Resume != "" && (w.Ephemeral || !sessionName.MatchString(w.Resume) || !filepath.IsLocal(w.Resume)) {
+		return w, errors.New("agent: resume requires a persistent session ID")
+	}
+	if w.OutputSchema != nil && !json.Valid(w.OutputSchema) {
+		return w, errors.New("agent: output schema is not valid JSON")
+	}
 	if w.Home == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -132,11 +145,13 @@ func (w Worker) environment(extra []string) []string {
 	return append(env, extra...)
 }
 
+var errWorkerClosed = errors.New("agent: worker closed before completing turn")
+
 const maxFrame = 64 << 20
 
 type stream struct {
 	ctx   context.Context
-	input io.WriteCloser
+	input io.Writer
 	lines *bufio.Scanner
 }
 
@@ -149,50 +164,11 @@ func (s stream) read(dst any) (json.RawMessage, error) {
 		if err := s.lines.Err(); err != nil {
 			return nil, err
 		}
-		return nil, errors.New("agent: worker closed before completing turn")
+		return nil, errWorkerClosed
 	}
 	raw := s.lines.Bytes()
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return nil, errors.New("agent: invalid worker frame")
 	}
 	return raw, nil
-}
-
-func (w Worker) execute(ctx context.Context, binary string, args, env []string, run func(stream) error) error {
-	if w.Executable != "" {
-		binary = w.Executable
-	}
-	cmd := exec.CommandContext(ctx, binary, args...)
-	prepareProcess(cmd)
-	cmd.Dir = w.Dir
-	cmd.Env = w.environment(env)
-	input, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	output, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	defer output.Close()
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("agent: start worker: %w", err)
-	}
-	stop := context.AfterFunc(ctx, func() { input.Close(); output.Close() })
-	lines := bufio.NewScanner(output)
-	lines.Buffer(make([]byte, 64<<10), maxFrame)
-	err = run(stream{ctx, input, lines})
-	stop()
-	input.Close()
-	if err != nil || ctx.Err() != nil {
-		_ = stopGroup(cmd)
-	} else {
-		_ = cmd.Process.Kill()
-	}
-	_ = cmd.Wait()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return err
 }

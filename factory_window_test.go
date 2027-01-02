@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func TestFactoryProgressWindow(t *testing.T) {
+func TestFactoryImmediateSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, err := Init(Config{APIKey: "fs_test", Name: "scheduler"})
 		if err != nil {
@@ -26,7 +26,7 @@ func TestFactoryProgressWindow(t *testing.T) {
 			sent <- b
 			return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
 		}
-		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: "install"})
+		f, err := c.Factory(Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -34,21 +34,15 @@ func TestFactoryProgressWindow(t *testing.T) {
 			if err := c.ForceFlush(ctx); err != nil {
 				return Result{}, err
 			}
-			<-sent // start and launch
-			ReportProgress(ctx, Result{SessionID: "session", Requests: []Request{{RequestID: "a"}}})
-			time.Sleep(500 * time.Millisecond)
-			ReportProgress(ctx, Result{Requests: []Request{{RequestID: "b"}}})
-			time.Sleep(499 * time.Millisecond)
-			synctest.Wait()
-			if len(sent) != 0 {
-				t.Errorf("got %d progress requests before the window closed", len(sent))
-			}
-			time.Sleep(time.Millisecond)
+			<-sent // start
+			ReportProgress(ctx, Result{SessionID: "session"})
+			ReportProgress(ctx, Result{SessionID: "different"})
+			time.Sleep(10 * time.Millisecond)
 			synctest.Wait()
 			if len(sent) != 1 {
-				t.Errorf("got %d progress requests at one second, want one", len(sent))
-			} else if b := <-sent; len(b.Events) != 1 || len(b.Evidence) != 2 {
-				t.Error("expected session and both requests together")
+				t.Errorf("got %d live updates, want one", len(sent))
+			} else if b := <-sent; len(b.Events) != 1 || b.Events[0].Observation.SessionID != "session" || b.Events[0].Observation.Status != "running" {
+				t.Error("missing live session")
 			}
 			return Result{}, nil
 		})

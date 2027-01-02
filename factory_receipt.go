@@ -5,10 +5,10 @@ import (
 	"time"
 )
 
-// FactoryReceipt reports one automatic delivery outcome. RecordType is "event"
-// or "evidence". Result is "accepted", "dropped" or "waiting" at shutdown.
+// FactoryReceipt reports the automatic delivery outcome for one event.
+// Result is "accepted", "dropped" or "waiting" at shutdown.
 type FactoryReceipt struct {
-	JobID, EventKey, RecordType, Result string
+	JobID, EventKey, Result string
 }
 
 type factoryReceipts struct {
@@ -21,7 +21,7 @@ type factoryReceipts struct {
 
 // The sender marks records under the same lock used to snapshot unresolved
 // records at shutdown. A late response cannot generate a second receipt.
-func (q *factoryQueue) resolve(records []factoryRecord, result string) {
+func (q *factoryQueue) resolve(records []*Event, result string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if !q.stopped {
@@ -31,15 +31,21 @@ func (q *factoryQueue) resolve(records []factoryRecord, result string) {
 }
 
 // Caller holds q.mu. A slow receipt handler must not stall delivery or a worker.
-func (q *factoryQueue) notify(records []factoryRecord, result string) {
+func (q *factoryQueue) notify(records []*Event, result string) {
+	if result == "dropped" {
+		for _, e := range records {
+			if e != nil && e.Observation.Status != "running" {
+				q.forgetEnd(*e)
+			}
+		}
+	}
 	r := &q.receipts
 	if r.callback == nil {
 		return
 	}
-	for _, record := range records {
-		if record != (factoryRecord{}) {
-			id := record.identity()
-			r.pending = append(r.pending, FactoryReceipt{id.JobID, id.EventKey, id.RecordType, result})
+	for _, e := range records {
+		if e != nil {
+			r.pending = append(r.pending, FactoryReceipt{e.Observation.JobID, e.EventKey, result})
 		}
 	}
 	if !q.stopped && r.workers == 0 && len(r.pending) > 0 {

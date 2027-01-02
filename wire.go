@@ -10,8 +10,7 @@ import (
 )
 
 type Batch struct {
-	Events   []Event    `json:"events"`
-	Evidence []Evidence `json:"evidence"`
+	Events []Event `json:"events"`
 }
 
 type Scope struct {
@@ -33,9 +32,10 @@ type Observation struct {
 	ParentStepID string    `json:"parentStepId,omitempty"`
 	Attempt      int       `json:"attempt"`
 	Status       string    `json:"status"`
-	Role         string    `json:"role"`
+	Role         string    `json:"role,omitempty"`
 	StartedAt    time.Time `json:"startedAt,omitzero"`
 	EndedAt      time.Time `json:"endedAt,omitzero"`
+	SessionID    string    `json:"sessionId,omitempty"`
 	Links        []Link    `json:"links,omitempty"`
 }
 
@@ -44,37 +44,8 @@ type Link struct {
 	IntegrationID string `json:"integrationId,omitempty"`
 	Host          string `json:"host,omitempty"`
 	ExecutionID   string `json:"executionId,omitempty"`
-	Source        string `json:"source,omitempty"`
-	InstallID     string `json:"installId,omitempty"`
-	ID            string `json:"id,omitempty"`
 }
 
-type Evidence struct {
-	Scope
-	Version   int    `json:"v"`
-	Kind      string `json:"kind"`
-	EventKey  string `json:"eventKey"`
-	JobID     string `json:"jobId"`
-	StepID    string `json:"stepId"`
-	Attempt   int    `json:"attempt"`
-	LaunchID  string `json:"launchId"`
-	Provider  string `json:"provider"`
-	InstallID string `json:"installId"`
-	SessionID string `json:"sessionId,omitempty"`
-	Request
-}
-
-// Request uses RequestID for Claude or both TurnID and ResponseID for Codex.
-// Incomplete or mixed identities do not produce request evidence.
-type Request struct {
-	RequestID  string `json:"requestId,omitempty"`
-	TurnID     string `json:"turnId,omitempty"`
-	ResponseID string `json:"responseId,omitempty"`
-	// EventUUID optionally correlates an exact Codex response with FancyTab.
-	EventUUID string `json:"eventUuid,omitempty"`
-}
-
-var eventUUID = regexp.MustCompile(`^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 var wireID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,255}$`)
 var refID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`)
 
@@ -93,21 +64,28 @@ func key(parts ...string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(encoded))
 }
 
-func (r Request) complete(provider string) bool {
-	switch provider {
-	case claude:
-		return validID(r.RequestID) && r.TurnID == "" && r.ResponseID == "" && r.EventUUID == ""
-	case codex:
-		return validID(r.TurnID) && validID(r.ResponseID) && r.RequestID == "" && (r.EventUUID == "" || eventUUID.MatchString(r.EventUUID))
+// UnmarshalJSON upgrades session links in older batches and open steps.
+func (o *Observation) UnmarshalJSON(data []byte) error {
+	type observation Observation
+	var stored struct {
+		observation
+		Links []struct {
+			Link
+			ID string
+		} `json:"links"`
 	}
-	return false
-}
-
-func (launch Evidence) request(session string, r Request) (Evidence, bool) {
-	if !r.complete(launch.Provider) {
-		return Evidence{}, false
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return err
 	}
-	launch.EventKey = key("request", launch.TenantID, launch.IntegrationID, launch.InstallID, launch.Provider, r.RequestID, r.ResponseID)
-	launch.Kind, launch.SessionID, launch.Request = "request", session, r
-	return launch, true
+	*o = Observation(stored.observation)
+	for _, l := range stored.Links {
+		if l.Kind == "original_session" {
+			if o.SessionID == "" && validID(l.ID) {
+				o.SessionID = l.ID
+			}
+		} else {
+			o.Links = append(o.Links, l.Link)
+		}
+	}
+	return nil
 }

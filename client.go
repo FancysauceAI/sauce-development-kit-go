@@ -4,7 +4,6 @@ package fancysauce
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,7 +32,7 @@ type Config struct {
 	APIKey                  string `json:"-"`
 	Name, Version, Endpoint string
 	Attribution             Attribution
-	// DisableFactoryAttribution skips SDK collector setup, factory evidence and delivery.
+	// DisableFactoryAttribution skips factory reporting and delivery.
 	// Provider tracing and batch result recording are independent.
 	DisableFactoryAttribution bool
 	// FactoryOutbox optionally persists pending factory batches in a private directory.
@@ -185,7 +184,7 @@ func (f *Factory) Send(ctx context.Context, batch Batch) error {
 	if f.client.disableFactoryAttribution {
 		return nil
 	}
-	payload, err := json.Marshal(batch)
+	payload, err := batch.payload()
 	if err != nil {
 		return err
 	}

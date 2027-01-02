@@ -17,51 +17,44 @@ const (
 	maxFactoryBytes   = 512 << 10
 )
 
-// Each record points into a queued run. Clear it when accepted or rejected
-// permanently so a partial delivery can be checkpointed on shutdown.
-type factoryRecord struct {
-	event    *Event
-	evidence *Evidence
-}
-
 type conflict struct {
 	IntegrationID, Host, JobID, EventKey, RecordType string
 }
 
-func (r factoryRecord) identity() conflict {
-	if e := r.event; e != nil {
-		return conflict{e.IntegrationID, e.Host, e.Observation.JobID, e.EventKey, "event"}
-	}
-	e := r.evidence
-	return conflict{e.IntegrationID, e.Host, e.JobID, e.EventKey, "evidence"}
+func (e *Event) identity() conflict {
+	return conflict{e.IntegrationID, e.Host, e.Observation.JobID, e.EventKey, "event"}
 }
 
-func factoryPayload(records []factoryRecord) Batch {
-	b := Batch{Events: []Event{}, Evidence: []Evidence{}}
-	for _, r := range records {
-		if r.event != nil {
-			b.Events = append(b.Events, *r.event)
-		} else if r.evidence != nil {
-			b.Evidence = append(b.Evidence, *r.evidence)
-		}
-	}
-	return b
+// The receiver requires both arrays, including for event-only clients.
+func (b Batch) payload() ([]byte, error) {
+	return json.Marshal(struct {
+		Batch
+		Evidence [0]struct{} `json:"evidence"`
+	}{Batch: b})
 }
 
-func factoryRecords(group []*queuedRun) []factoryRecord {
-	var records []factoryRecord
+// A nil entry marks an event already resolved by a partial delivery.
+func factoryRecords(group []*queuedRun) []*Event {
+	var records []*Event
 	for _, r := range group {
 		for i := range r.Events {
-			records = append(records, factoryRecord{event: &r.Events[i]})
-		}
-		for i := range r.Evidence {
-			records = append(records, factoryRecord{evidence: &r.Evidence[i]})
+			records = append(records, &r.Events[i])
 		}
 	}
 	return records
 }
 
-func (q *factoryQueue) deliver(ctx context.Context, group []*queuedRun, records []factoryRecord) error {
+func unresolved(records []*Event) Batch {
+	var b Batch
+	for _, e := range records {
+		if e != nil {
+			b.Events = append(b.Events, *e)
+		}
+	}
+	return b
+}
+
+func (q *factoryQueue) deliver(ctx context.Context, group []*queuedRun, records []*Event) error {
 	var err error
 	for i := 0; i < len(records); i += maxFactoryRecords {
 		if err = q.submit(ctx, records[i:min(i+maxFactoryRecords, len(records))]); err != nil {
@@ -69,9 +62,9 @@ func (q *factoryQueue) deliver(ctx context.Context, group []*queuedRun, records 
 		}
 	}
 	for _, r := range group {
-		n := len(r.Events) + len(r.Evidence)
+		n := len(r.Events)
 		if err != nil {
-			r.Batch = factoryPayload(records[:n])
+			r.Batch = unresolved(records[:n])
 		} else {
 			r.Batch = Batch{}
 		}
@@ -83,17 +76,17 @@ func (q *factoryQueue) deliver(ctx context.Context, group []*queuedRun, records 
 	return err
 }
 
-func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) error {
+func (q *factoryQueue) submit(ctx context.Context, records []*Event) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		b := factoryPayload(records)
-		count := len(b.Events) + len(b.Evidence)
+		b := unresolved(records)
+		count := len(b.Events)
 		if count == 0 {
 			return nil
 		}
-		payload, err := json.Marshal(b)
+		payload, err := b.payload()
 		if err != nil {
 			q.warn("could not encode factory records")
 			return err
@@ -137,10 +130,10 @@ func (q *factoryQueue) submit(ctx context.Context, records []factoryRecord) erro
 
 // A conflict within this request can name several attempts. Retry the first
 // alone to find out whether it also conflicts with an already stored record.
-func (q *factoryQueue) dropConflicts(records []factoryRecord, conflicts []conflict) bool {
+func (q *factoryQueue) dropConflicts(records []*Event, conflicts []conflict) bool {
 	first := make(map[conflict]int)
 	for i, r := range records {
-		if r == (factoryRecord{}) || !slices.Contains(conflicts, r.identity()) {
+		if r == nil || !slices.Contains(conflicts, r.identity()) {
 			continue
 		}
 		id := r.identity()

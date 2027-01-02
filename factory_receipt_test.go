@@ -18,11 +18,11 @@ func TestFactoryReceipts(t *testing.T) {
 	for _, code := range []int{400, 409, 413} {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
 			endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
-				for _, e := range b.Evidence {
-					if e.RequestID == "bad" {
+				for _, e := range b.Events {
+					if e.Observation.Status == "running" && e.Observation.SessionID != "" {
 						w.WriteHeader(code)
 						if code == 409 {
-							fmt.Fprintf(w, `{"conflicts":[{"integrationId":"scheduler","host":"worker","jobId":"job","eventKey":%q,"recordType":"evidence"}]}`, e.EventKey)
+							fmt.Fprintf(w, `{"conflicts":[{"integrationId":"scheduler","host":"worker","jobId":"job","eventKey":%q,"recordType":"event"}]}`, e.EventKey)
 						}
 						return
 					}
@@ -31,24 +31,22 @@ func TestFactoryReceipts(t *testing.T) {
 			})
 			got := make(chan fs.FactoryReceipt, 12)
 			c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryReceipt: func(r fs.FactoryReceipt) { got <- r }})
-			b, err := f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
-				return fs.Result{SessionID: "session", Requests: []fs.Request{{RequestID: "a"}, {RequestID: "bad"}, {RequestID: "b"}, {RequestID: "c"}, {RequestID: "d"}, {RequestID: "e"}}}, nil
+			b, err := f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(ctx context.Context, _ []string) (fs.Result, error) {
+				fs.ReportProgress(ctx, fs.Result{SessionID: "session"})
+				return fs.Result{}, nil
 			})
 			if err != nil || c.Shutdown(t.Context()) == nil {
 				t.Fatal("expected a delivery error", err)
 			}
 			want := map[fs.FactoryReceipt]bool{}
 			for _, e := range b.Events {
-				want[fs.FactoryReceipt{JobID: "job", EventKey: e.EventKey, RecordType: "event", Result: "accepted"}] = true
-			}
-			for _, e := range b.Evidence {
 				result := "accepted"
-				if e.RequestID == "bad" {
+				if e.Observation.Status == "running" && e.Observation.SessionID != "" {
 					result = "dropped"
 				}
-				want[fs.FactoryReceipt{JobID: "job", EventKey: e.EventKey, RecordType: "evidence", Result: result}] = true
+				want[fs.FactoryReceipt{JobID: "job", EventKey: e.EventKey, Result: result}] = true
 			}
-			if len(want) != 9 {
+			if len(want) != 3 {
 				t.Fatal(len(want))
 			}
 			for len(want) > 0 {
@@ -96,7 +94,7 @@ func TestFactoryWaitingReceipts(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(got) != 3 || got["first/dropped"] != 1 || got["first/waiting"] != 2 || got["next/waiting"] != 3 {
+	if len(got) != 3 || got["first/dropped"] != 1 || got["first/waiting"] != 1 || got["next/waiting"] != 2 {
 		t.Fatal(got)
 	}
 }
@@ -126,7 +124,7 @@ func TestReceiptDoesNotBlockWorker(t *testing.T) {
 	}()
 	select {
 	case err := <-done:
-		if err != nil || count.Load() != 4 {
+		if err != nil || count.Load() != 3 {
 			t.Fatal(err, count.Load())
 		}
 	case <-time.After(2 * time.Second):

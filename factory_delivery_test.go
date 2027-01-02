@@ -25,15 +25,18 @@ func factoryReceiver(t *testing.T, handle func(http.ResponseWriter, fs.Batch)) s
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		data, err := io.ReadAll(r.Body)
-		var batch fs.Batch
+		var batch struct {
+			fs.Batch
+			Evidence json.RawMessage
+		}
 		if err != nil || json.Unmarshal(data, &batch) != nil || r.URL.Path != "/v1/factory-runs" ||
-			len(data) > 512<<10 || len(batch.Events)+len(batch.Evidence) > 250 ||
-			batch.Events == nil || batch.Evidence == nil || len(batch.Events)+len(batch.Evidence) == 0 {
+			len(data) > 512<<10 || len(batch.Events) > 250 ||
+			string(batch.Evidence) != "[]" || strings.Contains(string(data), "original_session") || len(batch.Events) == 0 {
 			t.Errorf("invalid request to %s (%d bytes)", r.URL.Path, len(data))
 			w.WriteHeader(403)
 			return
 		}
-		handle(w, batch)
+		handle(w, batch.Batch)
 	}))
 	t.Cleanup(server.Close)
 	return server.URL
@@ -47,7 +50,7 @@ func deliveryClient(t *testing.T, cfg fs.Config) (*fs.Client, *fs.Factory) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = c.Shutdown(t.Context()) })
-	f, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool", InstallID: "install"})
+	f, err := c.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,8 +70,7 @@ func runStep(t *testing.T, f *fs.Factory, job string) {
 func TestFactoryBatchSnapshot(t *testing.T) {
 	var attempts atomic.Int32
 	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
-		if len(b.Events) != 2 || len(b.Evidence) != 2 || len(b.Events[1].Observation.Links) != 1 || b.Events[1].Observation.Links[0].ID != "session" ||
-			b.Evidence[1].RequestID != "request" {
+		if len(b.Events) != 2 || len(b.Events[1].Observation.Links) != 1 || b.Events[1].Observation.Links[0].Host != "other" || b.Events[1].Observation.SessionID != "session" {
 			t.Error("queued batch changed")
 		}
 		attempts.Add(1)
@@ -76,15 +78,15 @@ func TestFactoryBatchSnapshot(t *testing.T) {
 	})
 	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint})
 	workers := 0
-	b, err := f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
+	b, err := f.Job("job").Claude(t.Context(), fs.Step{Name: "build", Handoff: &fs.Handoff{Host: "other", IntegrationID: "upstream", ExecutionID: "parent"}}, func(context.Context, []string) (fs.Result, error) {
 		workers++
-		return fs.Result{SessionID: "session", Requests: []fs.Request{{RequestID: "request"}}}, nil
+		return fs.Result{SessionID: "session"}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.Events[1].Observation.Links[0].ID = "changed"
-	b.Evidence[1].RequestID = "changed"
+	b.Events[1].Observation.Links[0].Host = "changed"
+	b.Events[1].Observation.SessionID = "changed"
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	if err := c.ForceFlush(ctx); err != nil || attempts.Load() != 1 || workers != 1 {
@@ -134,40 +136,38 @@ func TestFactoryRejections(t *testing.T) {
 			var mu sync.Mutex
 			var accepted []string
 			endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
-				if status == 413 && len(b.Events)+len(b.Evidence) > 1 {
+				if status == 413 && len(b.Events) > 1 {
 					w.WriteHeader(413)
 					return
 				}
-				for _, e := range b.Evidence {
-					if e.RequestID == "bad" && status != 413 {
+				for _, e := range b.Events {
+					if e.Observation.Status == "running" && e.Observation.SessionID != "" && status != 413 {
 						w.WriteHeader(status)
 						if status == 409 {
-							fmt.Fprintf(w, `{"conflicts":[{"integrationId":"scheduler","host":"worker","jobId":"job","eventKey":%q,"recordType":"evidence"}]}`, e.EventKey)
+							fmt.Fprintf(w, `{"conflicts":[{"integrationId":"scheduler","host":"worker","jobId":"job","eventKey":%q,"recordType":"event"}]}`, e.EventKey)
 						}
 						return
 					}
 				}
 				mu.Lock()
 				defer mu.Unlock()
-				for range b.Events {
-					accepted = append(accepted, "event")
-				}
-				for _, e := range b.Evidence {
-					accepted = append(accepted, e.Kind+e.RequestID)
+				for _, e := range b.Events {
+					accepted = append(accepted, e.Observation.Status+e.Observation.SessionID)
 				}
 				w.WriteHeader(204)
 			})
 			c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, Warn: func(string) { warned.Store(true) }})
-			_, err := f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
-				return fs.Result{SessionID: "session", Requests: []fs.Request{{RequestID: "bad"}, {RequestID: "good"}}}, nil
+			_, err := f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(ctx context.Context, _ []string) (fs.Result, error) {
+				fs.ReportProgress(ctx, fs.Result{SessionID: "session"})
+				return fs.Result{}, nil
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			flush, shutdown := c.ForceFlush(t.Context()), c.Shutdown(t.Context())
-			want := []string{"event", "event", "launch", "requestgood"}
+			want := []string{"running", "completedsession"}
 			if status == 413 {
-				want = append(want, "requestbad")
+				want = append(want, "runningsession")
 				if flush != nil || shutdown != nil {
 					t.Fatal(flush, shutdown)
 				}
@@ -315,7 +315,7 @@ func checkOverflow(t *testing.T, dir string) {
 	if err := c.Shutdown(t.Context()); err == nil || !warned.Load() {
 		t.Fatal("silent overflow")
 	}
-	if _, ok := jobs.Load("oldest/running"); ok || calls.Load() > 6 || dropped.Load() != 3 {
+	if _, ok := jobs.Load("oldest/running"); ok || calls.Load() > 6 || dropped.Load() != 2 {
 		t.Fatal("wrong eviction order or missing coalescing", calls.Load())
 	}
 	for i := range 256 {
@@ -328,27 +328,25 @@ func checkOverflow(t *testing.T, dir string) {
 func TestFactoryRequestLimits(t *testing.T) {
 	var count atomic.Int32
 	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
-		count.Add(int32(len(b.Events) + len(b.Evidence)))
+		count.Add(int32(len(b.Events)))
 		w.WriteHeader(204)
 	})
 	c, _ := deliveryClient(t, fs.Config{Endpoint: endpoint})
 	long := strings.Repeat("x", 256)
-	f, err := c.Factory(fs.Deployment{TenantID: long, IntegrationID: long, InstallID: long, Host: long, Namespace: "pool"})
+	f, err := c.Factory(fs.Deployment{TenantID: long, IntegrationID: long, Host: long, Namespace: "pool"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := long[:128]
-	_, err = f.Job(id).Codex(t.Context(), fs.Step{Name: id, LaunchID: id}, func(context.Context, []string) (fs.Result, error) {
-		result := fs.Result{SessionID: long}
-		for i := range 501 {
-			result.Requests = append(result.Requests, fs.Request{TurnID: long, ResponseID: fmt.Sprintf("%s%03d", long[:253], i)})
+	// Force splitting by both event count and encoded bytes.
+	step := fs.Step{Name: id, ParentStepID: long, Handoff: &fs.Handoff{IntegrationID: long, Host: long, ExecutionID: long}}
+	for i := range 501 {
+		step.Attempt = i + 1
+		if _, err := f.Job(id).Observe(t.Context(), step, fs.Observation{Role: id, Status: "running", StartedAt: time.Now(), SessionID: long}); err != nil {
+			t.Fatal(err)
 		}
-		return result, nil
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	if err := c.Shutdown(t.Context()); err != nil || count.Load() != 504 {
-		t.Fatal("lost records", count.Load(), err)
+	if err := c.Shutdown(t.Context()); err != nil || count.Load() != 501 {
+		t.Fatal("lost events", count.Load(), err)
 	}
 }
