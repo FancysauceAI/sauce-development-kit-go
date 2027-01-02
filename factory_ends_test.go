@@ -10,6 +10,7 @@ import (
 	"time"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
+	"github.com/FancysauceAI/sauce-development-kit-go/agent"
 )
 
 func TestAgentEndConflict(t *testing.T) {
@@ -158,4 +159,36 @@ func TestObservedEndDuringAgentRun(t *testing.T) {
 	if err != nil || len(b.Events) != 1 || b.Events[0].Observation.Status != "running" {
 		t.Fatal("queued a conflicting agent end", err)
 	}
+}
+
+func TestWatchdogDuringLaunch(t *testing.T) {
+	var r outcomeReceiver
+	c, f := deliveryClient(t, fs.Config{Endpoint: r.endpoint(t), FactoryOutbox: t.TempDir()})
+	job, step := f.Job("job"), fs.Step{Name: "build", LaunchID: "launch"}
+	w := agent.Worker{Start: func(ctx context.Context, _ agent.Command) (agent.Process, error) {
+		now := time.Now().UTC()
+		in := fs.Observation{Status: "cancelled", Role: "agent", StartedAt: now.Add(-time.Second), EndedAt: now}
+		batch, err := job.Observe(ctx, step, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ForceFlush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		r.check(t, "cancelled", 2)
+		if len(batch.Events) != 2 || batch.Events[0].Observation.Status != "running" ||
+			!batch.Events[0].Observation.StartedAt.Equal(in.StartedAt) || !batch.Events[0].Observation.EndedAt.IsZero() ||
+			batch.Events[1].Observation.Status != "cancelled" {
+			t.Fatal("watchdog did not queue a timed start and end together", batch)
+		}
+		return agent.Process{}, context.Canceled
+	}}
+	_, err := (agent.Codex{Worker: w, CodexHome: t.TempDir()}).Run(t.Context(), job, step, "hello")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("unexpected launcher result", err)
+	}
+	if err := c.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.check(t, "cancelled", 2)
 }

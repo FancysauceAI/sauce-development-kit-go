@@ -13,7 +13,8 @@ import (
 // ErrObservationConflict signals conflicting ends or outcomes for one attempt.
 var ErrObservationConflict = errors.New("fancysauce: conflicting step outcomes")
 
-// Observe queues one externally timed event. Supply Role, Status, StartedAt
+// Observe queues an externally timed event. An end during worker launch
+// includes the pending start in the same batch. Supply Role, Status, StartedAt
 // and (except for running) EndedAt. Job and Step supply all identities.
 // Replay an unchanged event safely, including after restarting the scheduler.
 func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, error) {
@@ -61,6 +62,7 @@ func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, err
 		}
 		defer q.endStep()
 	}
+	var batch Batch
 	var open string
 	var saved chan struct{}
 	if phase == "finish" {
@@ -74,13 +76,14 @@ func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, err
 			// owns this end, neither progress nor the worker may reopen it.
 			p.mu.Lock()
 			p.done = true
+			p.includeStart(&batch, obs.StartedAt)
 			open = p.open
 			p.mu.Unlock()
 		}
 	} else if _, err := json.Marshal(event); err != nil {
 		return Batch{}, err
 	}
-	batch := Batch{Events: []Event{event}}
+	batch.Events = append(batch.Events, event)
 	q.enqueue(batch, false, open, saved)
 	return batch, nil
 }

@@ -50,6 +50,16 @@ func (p *stepProgress) event(kind string, obs Observation) Event {
 		EventKey: key(kind, l.TenantID, l.IntegrationID, l.Host, l.LaunchID)}
 }
 
+// When a watchdog or a startup failure ends a pending launch, publish the
+// pair together without creating an open record. The caller holds p.mu.
+func (p *stepProgress) includeStart(batch *Batch, at time.Time) {
+	if p.start.Observation.StartedAt.IsZero() {
+		start := p.start
+		start.Observation.StartedAt = at
+		batch.Events = append(batch.Events, start)
+	}
+}
+
 func (p *stepProgress) record(r Result, final *Observation) error {
 	var delta Batch
 	var saved chan struct{}
@@ -63,12 +73,7 @@ func (p *stepProgress) record(r Result, final *Observation) error {
 		if _, saved, err = q.rememberEnd(end); err != nil {
 			return err
 		}
-		if p.start.Observation.StartedAt.IsZero() {
-			// Startup failed or was cancelled. Publish the pair together
-			// without creating an open step for a process that never ran.
-			p.start.Observation.StartedAt = final.StartedAt
-			delta.Events = append(delta.Events, p.start)
-		}
+		p.includeStart(&delta, final.StartedAt)
 		delta.Events = append(delta.Events, end)
 	}
 	if len(delta.Events)+len(delta.Evidence) > 0 {
