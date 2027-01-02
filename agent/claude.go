@@ -77,6 +77,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		}
 		args = append(args, "--plugin-dir", path)
 	}
+	step.DeferLaunch = true
 	out.Batch, err = job.Claude(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		ctx, cancel := w.runContext(ctx)
 		defer cancel()
@@ -233,12 +234,17 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 					ids.NoCollector = failedHook || id == ""
 					if loaded.Name != "" {
 						ids.SessionID = out.SessionID
+						fs.ReportProgress(s.ctx, *ids)
 					}
 				}
 			}
 		case "assistant":
 			if ids.SessionID != "" && f.SessionID == ids.SessionID && string(f.Parent) == "null" && f.RequestID != "" {
-				ids.Requests = append(ids.Requests, fs.Request{RequestID: f.RequestID})
+				request := fs.Request{RequestID: f.RequestID}
+				ids.Requests = append(ids.Requests, request)
+				if !ids.NoCollector {
+					fs.ReportProgress(s.ctx, fs.Result{Requests: []fs.Request{request}})
+				}
 			}
 		case "result":
 			if out.SessionID == "" || f.SessionID != out.SessionID {

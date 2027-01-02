@@ -43,7 +43,7 @@ func TestFactoryOutboxRestart(t *testing.T) {
 				t.Fatal("expected private outbox", err)
 			}
 			files, err := os.ReadDir(dir)
-			if err != nil || len(files) != 1 {
+			if err != nil || len(files) != 2 {
 				t.Fatal("missing batch on return", err)
 			}
 			info, err = files[0].Info()
@@ -80,7 +80,7 @@ func TestFactoryOutboxRestart(t *testing.T) {
 				}
 			}
 			c, _ = deliveryClient(t, cfg)
-			if err := c.Shutdown(t.Context()); err != nil || accepted.Load() != 2 {
+			if err := c.Shutdown(t.Context()); err != nil || accepted.Load() != 4 {
 				t.Fatal("restart lost batches", err)
 			}
 			if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
@@ -100,7 +100,7 @@ func TestFactoryPartialRestart(t *testing.T) {
 		case 2:
 			w.WriteHeader(403)
 		default:
-			if len(b.Events) != 0 || len(b.Evidence) != 1 {
+			if len(b.Events) != 1 || b.Events[0].Observation.Status != "completed" || len(b.Evidence) != 1 {
 				t.Error("replayed a dropped event or lost evidence")
 			}
 			w.WriteHeader(204)

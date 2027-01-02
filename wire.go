@@ -103,24 +103,11 @@ func (r Request) complete(provider string) bool {
 	return false
 }
 
-func evidence(launch Evidence, result Result) []Evidence {
-	rows := []Evidence{launch}
-	if !validID(result.SessionID) {
-		return rows
+func (launch Evidence) request(session string, r Request) (Evidence, bool) {
+	if !r.complete(launch.Provider) {
+		return Evidence{}, false
 	}
-	seen := make(map[string]bool)
-	for _, request := range result.Requests {
-		if !request.complete(launch.Provider) {
-			continue
-		}
-		id := key("request", launch.TenantID, launch.IntegrationID, launch.InstallID, launch.Provider, request.RequestID, request.ResponseID)
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		claim := launch
-		claim.Kind, claim.EventKey, claim.SessionID, claim.Request = "request", id, result.SessionID, request
-		rows = append(rows, claim)
-	}
-	return rows
+	launch.EventKey = key("request", launch.TenantID, launch.IntegrationID, launch.InstallID, launch.Provider, r.RequestID, r.ResponseID)
+	launch.Kind, launch.SessionID, launch.Request = "request", session, r
+	return launch, true
 }

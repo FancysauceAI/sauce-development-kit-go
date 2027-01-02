@@ -65,7 +65,7 @@ func TestDeliveryParity(t *testing.T) {
 		if err != c.err {
 			t.Fatal(err)
 		}
-		e := batch.Events[0]
+		e := batch.Events[len(batch.Events)-1]
 		if e.EventKey == "" || e.Observation.StartedAt.IsZero() || e.Observation.EndedAt.Before(e.Observation.StartedAt) {
 			t.Fatalf("invalid event: %+v", e)
 		}
@@ -95,7 +95,7 @@ func TestCallerOwnsExecution(t *testing.T) {
 	for _, attempt := range []int{3, 1, 1} {
 		batch, err := job.Claude(ctx, fs.Step{Name: "build", Visit: 2, Attempt: attempt}, func(received context.Context, env []string) (fs.Result, error) {
 			calls++
-			if received != ctx || len(env) != 5 || !slices.Contains(env, "SOUS_RUN_ID=job-42") ||
+			if received.Done() != ctx.Done() || len(env) != 5 || !slices.Contains(env, "SOUS_RUN_ID=job-42") ||
 				!slices.Contains(env, "FANCYSAUCE_FACTORY_RUN_ENV=SOUS_RUN_ID") ||
 				!slices.Contains(env, "FANCYSAUCE_FACTORY_LAUNCH_ENV=SOUS_LAUNCH_ID") ||
 				!slices.Contains(env, "FANCYSAUCE_FACTORY_NAMESPACE=pool-1") {
@@ -129,7 +129,7 @@ func TestOnlyExactProviderIDs(t *testing.T) {
 		{SessionID: "thread", Requests: []fs.Request{{ResponseID: "r"}, {TurnID: "t"}, {TurnID: "t", ResponseID: "r", RequestID: "q"}, {TurnID: "t", ResponseID: "not an identifier"}}},
 	} {
 		b, err := job.Codex(t.Context(), fs.Step{Name: "review"}, func(context.Context, []string) (fs.Result, error) { return r, context.Canceled })
-		if err != context.Canceled || len(b.Evidence) != 1 || b.Events[0].Observation.Status != "cancelled" {
+		if err != context.Canceled || len(b.Evidence) != 1 || b.Events[1].Observation.Status != "cancelled" {
 			t.Fatalf("unexpected claim %+v err %v", b, err)
 		}
 	}

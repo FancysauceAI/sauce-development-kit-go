@@ -25,12 +25,12 @@ func TestFactoryAtomicPublication(t *testing.T) {
 	_, f := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryOutbox: dir})
 	runStep(t, f, "job")
 	files, err := os.ReadDir(dir)
-	if err != nil || len(files) != 1 {
+	if err != nil || len(files) != 2 {
 		t.Fatal("missing outbox file", err)
 	}
 	var events [4096]byte
 	n, err := syscall.Read(fd, events[:])
-	if err != nil || !bytes.Contains(events[:n], []byte(files[0].Name())) {
+	if err != nil || !bytes.Contains(events[:n], []byte(files[0].Name())) || !bytes.Contains(events[:n], []byte(files[1].Name())) {
 		t.Fatal("outbox file was not published by rename", err)
 	}
 }

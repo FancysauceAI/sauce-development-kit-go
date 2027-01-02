@@ -17,10 +17,10 @@ import (
 
 func verifyClaim(t *testing.T, out Result, err error, id string) {
 	t.Helper()
-	if err != nil || out.Text != "done" || len(out.Batch.Events) != 1 || len(out.Batch.Evidence) != 2 {
+	if err != nil || out.Text != "done" || len(out.Batch.Events) < 2 || len(out.Batch.Evidence) != 2 {
 		t.Fatal("expected a completed turn with launch and request", out, err)
 	}
-	links := out.Batch.Events[0].Observation.Links
+	links := out.Batch.Events[len(out.Batch.Events)-1].Observation.Links
 	if len(links) != 1 || links[0].ID != out.SessionID || links[0].InstallID != id || out.Batch.Evidence[0].InstallID != id || out.Batch.Evidence[1].InstallID != id {
 		t.Fatal("incorrect installation or session", out.Batch)
 	}

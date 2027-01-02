@@ -26,7 +26,7 @@ func TestInitAndFactoryDelivery(t *testing.T) {
 		}
 		raw, err := io.ReadAll(r.Body)
 		var got fs.Batch
-		if err != nil || json.Unmarshal(raw, &got) != nil || strings.Contains(string(raw), apiKey) || len(got.Events) != 1 || len(got.Evidence) != 2 || got.Events[0].IntegrationID != "scheduler" {
+		if err != nil || json.Unmarshal(raw, &got) != nil || strings.Contains(string(raw), apiKey) || len(got.Events) != 2 || len(got.Evidence) != 2 || got.Events[0].IntegrationID != "scheduler" {
 			t.Error("unexpected batch")
 		}
 		if n == 1 {

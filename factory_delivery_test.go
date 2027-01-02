@@ -67,7 +67,7 @@ func runStep(t *testing.T, f *fs.Factory, job string) {
 func TestFactoryBatchSnapshot(t *testing.T) {
 	var attempts atomic.Int32
 	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
-		if len(b.Events) != 1 || len(b.Evidence) != 2 || len(b.Events[0].Observation.Links) != 1 || b.Events[0].Observation.Links[0].ID != "session" ||
+		if len(b.Events) != 2 || len(b.Evidence) != 2 || len(b.Events[1].Observation.Links) != 1 || b.Events[1].Observation.Links[0].ID != "session" ||
 			b.Evidence[1].RequestID != "request" {
 			t.Error("queued batch changed")
 		}
@@ -83,7 +83,7 @@ func TestFactoryBatchSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.Events[0].Observation.Links[0].ID = "changed"
+	b.Events[1].Observation.Links[0].ID = "changed"
 	b.Evidence[1].RequestID = "changed"
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
@@ -105,7 +105,7 @@ func TestFactoryWorkerErrors(t *testing.T) {
 	b, err := f.Job("a").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
 		return fs.Result{}, failed
 	})
-	if err != failed || len(b.Events) != 1 {
+	if err != failed || len(b.Events) != 2 {
 		t.Fatal("lost worker result", err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -114,7 +114,7 @@ func TestFactoryWorkerErrors(t *testing.T) {
 		cancel()
 		return fs.Result{}, ctx.Err()
 	})
-	if err != context.Canceled || len(b.Events) != 1 {
+	if err != context.Canceled || len(b.Events) != 2 {
 		t.Fatal("lost cancellation", err)
 	}
 	if err := c.Shutdown(t.Context()); err != nil {
@@ -165,7 +165,7 @@ func TestFactoryRejections(t *testing.T) {
 				t.Fatal(err)
 			}
 			flush, shutdown := c.ForceFlush(t.Context()), c.Shutdown(t.Context())
-			want := []string{"event", "launch", "requestgood"}
+			want := []string{"event", "event", "launch", "requestgood"}
 			if status == 413 {
 				want = append(want, "requestbad")
 				if flush != nil || shutdown != nil {
@@ -205,7 +205,7 @@ func TestFactoryFlushBoundary(t *testing.T) {
 	defer finish()
 	var received atomic.Int32
 	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
-		if received.Add(int32(len(b.Events))) == 1 {
+		if received.Add(int32(len(b.Events))) == 2 {
 			<-first
 		} else {
 			<-second
@@ -247,7 +247,7 @@ func TestFactoryFlushBoundary(t *testing.T) {
 		t.Fatal("later job blocked earlier flush")
 	}
 	finish()
-	if err := c.Shutdown(t.Context()); err != nil || received.Load() != 2 {
+	if err := c.Shutdown(t.Context()); err != nil || received.Load() != 4 {
 		t.Fatal("flush cancellation lost a job", err)
 	}
 }
@@ -275,7 +275,7 @@ func checkOverflow(t *testing.T, dir string) {
 			<-release
 		}
 		for _, e := range b.Events {
-			if _, dup := jobs.LoadOrStore(e.Observation.JobID, true); dup {
+			if _, dup := jobs.LoadOrStore(e.Observation.JobID+"/"+e.Observation.Status, true); dup {
 				t.Error("duplicate job")
 			}
 		}
@@ -295,7 +295,7 @@ func checkOverflow(t *testing.T, dir string) {
 	}
 	runStep(t, f, "oldest")
 	var wg sync.WaitGroup
-	for i := range 512 {
+	for i := range 256 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -307,11 +307,11 @@ func checkOverflow(t *testing.T, dir string) {
 	if err := c.Shutdown(t.Context()); err == nil || !warned.Load() {
 		t.Fatal("silent overflow")
 	}
-	if _, ok := jobs.Load("oldest"); ok || calls.Load() > 6 {
+	if _, ok := jobs.Load("oldest/running"); ok || calls.Load() > 6 {
 		t.Fatal("wrong eviction order or missing coalescing", calls.Load())
 	}
-	for i := range 512 {
-		if _, ok := jobs.Load(strconv.Itoa(i)); !ok {
+	for i := range 256 {
+		if _, ok := jobs.Load(strconv.Itoa(i) + "/completed"); !ok {
 			t.Fatalf("lost job %d", i)
 		}
 	}
@@ -340,7 +340,7 @@ func TestFactoryRequestLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Shutdown(t.Context()); err != nil || count.Load() != 503 {
+	if err := c.Shutdown(t.Context()); err != nil || count.Load() != 504 {
 		t.Fatal("lost records", count.Load(), err)
 	}
 }

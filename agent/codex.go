@@ -42,6 +42,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 	if job.FactoryAttributionEnabled() && (a.PluginID != "" || a.ManagedHook != "") && !collector.valid() {
 		return result, errors.New("agent: expected a collector plugin ID or an absolute managed hook path")
 	}
+	step.DeferLaunch = true
 	result.Batch, err = job.Codex(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		ctx, cancel := w.runContext(ctx)
 		defer cancel()
@@ -151,6 +152,9 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		}
 		if hooks != nil {
 			ids.InstallID = collector.installation(hooks)
+			if ids.InstallID != "" {
+				fs.ReportProgress(s.ctx, fs.Result{InstallID: ids.InstallID, SessionID: thread})
+			}
 			if w.RequireCollector && ids.InstallID == "" {
 				return errors.New("agent: missing Codex collector installation")
 			}
@@ -201,6 +205,10 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		case "rawResponse/completed":
 			if rawEvents && p.TurnID == turn {
 				responses.add(turn, p.ResponseID, p.Usage)
+				if hooks != nil && ids.InstallID != "" && p.ResponseID != "" {
+					// Published native IDs cannot be amended with a UUID later.
+					fs.ReportProgress(s.ctx, fs.Result{Requests: []fs.Request{{TurnID: turn, ResponseID: p.ResponseID}}})
+				}
 			}
 		case "thread/tokenUsage/updated":
 			if rawEvents && p.TurnID == turn {

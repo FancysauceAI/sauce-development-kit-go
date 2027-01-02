@@ -28,7 +28,7 @@ func (*recorder) Close() error { return nil }
 
 func script(lines ...string) (stream, *recorder) {
 	input := &recorder{}
-	return stream{input, bufio.NewScanner(strings.NewReader(strings.Join(lines, "\n")))}, input
+	return stream{context.Background(), input, bufio.NewScanner(strings.NewReader(strings.Join(lines, "\n")))}, input
 }
 
 func claudeFixture(t *testing.T) (dir, manifest, body string) {
@@ -229,10 +229,10 @@ func TestRunDeliversFailedTurns(t *testing.T) {
 		Codex{Worker: w, PluginID: "fancysauce-savings@test"}.Run,
 	} {
 		out, err := run(t.Context(), f.Job("job"), fs.Step{Name: "build"}, "hello")
-		if !errors.Is(err, os.ErrNotExist) || len(out.Batch.Events) != 1 {
+		if !errors.Is(err, os.ErrNotExist) || len(out.Batch.Events) != 2 {
 			t.Fatal("expected worker start failure and batch", err)
 		}
-		keys = append(keys, out.Batch.Events[0].EventKey)
+		keys = append(keys, out.Batch.Events[1].EventKey)
 	}
 	if err := c.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)

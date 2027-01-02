@@ -24,7 +24,7 @@ func TestFactoryRepeatedIdentity(t *testing.T) {
 			close(ready)
 			<-release
 		case 2, 3:
-			want := 4 - int(calls.Load())
+			want := 6 - int(calls.Load())
 			if len(b.Events) != want || b.Events[0].Observation.Attempt != 1 || len(b.Evidence) != 2 {
 				t.Errorf("wanted %d events starting with attempt one and both evidence records", want)
 				w.WriteHeader(403)
@@ -34,7 +34,7 @@ func TestFactoryRepeatedIdentity(t *testing.T) {
 			fmt.Fprintf(w, `{"conflicts":[{"integrationId":"scheduler","host":"worker","jobId":"job","eventKey":%q,"recordType":"event"}]}`, b.Events[0].EventKey)
 			return
 		case 4:
-			if len(b.Events) != 0 || len(b.Evidence) != 2 {
+			if len(b.Events) != 2 || b.Events[0].Observation.Status != "completed" || b.Events[1].Observation.Status != "completed" || len(b.Evidence) != 2 {
 				t.Error("second conflict should remove the remaining event only")
 			}
 		}

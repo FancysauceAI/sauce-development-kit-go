@@ -86,6 +86,13 @@ func fakeCLI() {
 			if strings.Contains(in.Text(), `"plugins":`) {
 				_ = json.Unmarshal(in.Bytes(), &start)
 			}
+		case "hold":
+			for {
+				if _, err := os.Stat("release"); err == nil {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
 		case "wait":
 			time.Sleep(time.Minute)
 		case "install":
@@ -236,7 +243,7 @@ func TestTerminalDefaults(t *testing.T) {
 			}
 			put(t, "dialogue", script)
 			out, err := run(t.Context(), job, step, "hello")
-			if err != nil || out.Text != "done" || out.SessionID == "" || len(out.Batch.Events) != 1 || len(out.Batch.Evidence) != 0 || len(out.Batch.Events[0].Observation.Links) != 0 {
+			if err != nil || out.Text != "done" || out.SessionID == "" || len(out.Batch.Events) != 2 || len(out.Batch.Evidence) != 0 || len(out.Batch.Events[0].Observation.Links) != 0 {
 				t.Fatal("missing collector must keep only the step", out, err)
 			}
 			frames := checkInvocation(t, env, args)
