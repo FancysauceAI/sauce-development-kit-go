@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/FancysauceAI/sauce-development-kit-go/internal/worker"
 )
 
 const (
@@ -145,6 +147,7 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	if invoke == nil {
 		return Batch{}, errors.New("fancysauce: missing worker")
 	}
+	ctx, adapter := worker.Take(ctx)
 	if !j.FactoryAttributionEnabled() {
 		if ctx.Value(progressKey{}) != nil {
 			ctx = context.WithValue(ctx, progressKey{}, (*stepProgress)(nil))
@@ -219,7 +222,11 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	p.batch, p.seen = Batch{}, nil
 	p.mu.Unlock()
 	if p.launch.InstallID == "" || result.NoCollector {
-		j.factory.client.factory.warn(provider + ": collector unavailable or unverified, sending the step without collector evidence")
+		msg := "collector unavailable or unverified"
+		if adapter != nil && len(adapter.Ambiguous) > 0 {
+			msg = "ambiguous collector data folders: " + strings.Join(adapter.Ambiguous, ", ")
+		}
+		q.warn(provider + ": " + msg + ", sending the step without collector evidence")
 	}
 	return batch, err
 }

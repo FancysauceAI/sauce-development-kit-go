@@ -12,6 +12,7 @@ import (
 	"time"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
+	"github.com/FancysauceAI/sauce-development-kit-go/internal/worker"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -103,6 +104,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		args = append(args, "--plugin-dir", path)
 	}
 	var cleanup error
+	ctx, launch := worker.Prepare(ctx)
 	step.DeferLaunch = true
 	out.Batch, err = job.Claude(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		ctx, cancel := w.runContext(ctx)
@@ -152,13 +154,13 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 			}
 			args = append(args, "--append-system-prompt-file", file.Name())
 		}
+		state.proof = sessionProof{data: w.CollectorData, launch: launch}
 		if collecting(job) && w.Resume != "" {
-			proof, release, err := beginResume(config, w.Resume)
+			release, err := state.proof.beginResume(config, w.Resume)
 			if err != nil {
 				return ids, err
 			}
 			defer release()
-			state.proof = proof
 		}
 		var turnErr error
 		turnErr, cleanup = w.executeTurn(ctx, "claude", args, env, func(s stream) error { return state.turn(s, prompt, &out, &ids) })
@@ -294,6 +296,9 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 						return errors.New("agent: Claude collector changed during startup")
 					}
 					if loaded.Name != "" && !rejected {
+						if strings.HasPrefix(loaded.Source, loaded.Name+"@") {
+							c.proof.plugin = loaded.Source
+						}
 						ids.InstallID = c.proof.installation(c.job, c.config, out.SessionID)
 						ids.NoCollector = ids.InstallID == ""
 						ids.SessionID = out.SessionID

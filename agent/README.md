@@ -32,6 +32,7 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Worker.MCPServers` | Map server names to CLI-native configs. Nil uses CLI settings. An empty map disables configured servers. Claude uses strict MCP config. Codex disables unlisted servers from `config/read` and merges per-server settings, including `enabled_tools` and `disabled_tools`. Plugins and apps can provide additional tools. |
 | `Worker.Timeout` | Zero leaves the deadline to the caller’s context. A positive duration sets an additional limit. |
 | `Worker.Ephemeral` | Disable local session persistence. This can prevent usage collection. |
+| `Worker.CollectorData` | Select a collector folder name such as `fancysauce-savings-local` under the CLI configuration directory’s `plugins/data`. Paths are rejected. |
 | `Worker.RequireCollector` | Require the available preflight checks and proof for the actual session. |
 | `Claude.ConfigDir` | Override `CLAUDE_CONFIG_DIR`, normally `~/.claude`. |
 | `Claude.SettingSources` | Choose setting sources such as `user`, `project` and `local`. Nil keeps defaults. An empty slice selects none. |
@@ -145,7 +146,7 @@ Use a trusted, immutable Claude collector bundle. The SDK checks the Go launcher
 
 Trusted Codex collector hooks pinned through `Codex.Config` for this launch take precedence over plugin and managed hooks and still require session-folder proof.
 
-Before sending the prompt, strict mode checks Claude's loaded collector or Codex's trusted directory and thread hooks. Only after session startup can the SDK verify that exactly one collector data folder contains `state/sessions/<session id>`. It reads that folder's `install.json` and checks again at turn end if needed. Strict mode returns an error if proof is missing or ambiguous, even when the prompt has already been sent. `Deployment.InstallID` overrides the ID only. It cannot establish session ownership or grant hook trust.
+Before sending the prompt, strict mode checks Claude's loaded collector or Codex's trusted directory and thread hooks. After session startup, the SDK checks for `state/sessions/<session id>` and reads the matching folder's `install.json`. It checks again at turn end if needed. With `CollectorData`, all checks use only that folder. Otherwise, when several folders match, a verified plugin ID can select its own folder. If the match remains ambiguous, the client warns with the folder names and omits collector evidence. Strict mode returns an error if proof is missing or ambiguous, even when the prompt has already been sent. `Deployment.InstallID` overrides the ID only. It cannot establish session ownership or grant hook trust.
 
 On resume the SDK snapshots file metadata under the session folder before
 launch. Proof requires a new or replaced regular file or a change in its size

@@ -8,9 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 	"sync"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
+	"github.com/FancysauceAI/sauce-development-kit-go/internal/worker"
 )
 
 var sessionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$`)
@@ -19,54 +22,45 @@ var collectorData = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview|-s
 // A fresh session creates a directory. For a resume, remember the regular
 // files before starting the CLI and require a new or rewritten file.
 type sessionProof struct {
-	session string
-	before  map[string]os.FileInfo
-	invalid bool
+	data, plugin string
+	launch       *worker.Launch
+	session      string
+	before       map[string]os.FileInfo
+	invalid      bool
 }
 
 var resuming sync.Map
 
-func beginResume(home, id string) (sessionProof, func(), error) {
+func (p *sessionProof) beginResume(home, id string) (func(), error) {
 	canonical, err := filepath.EvalSymlinks(home)
 	if err != nil {
 		canonical = home
 	}
 	key := filepath.Join(canonical, id)
 	if _, busy := resuming.LoadOrStore(key, true); busy {
-		return sessionProof{}, nil, errors.New("agent: session already resuming")
+		return nil, errors.New("agent: session already resuming")
 	}
+	// The verified plugin ID is known only after launch. Snapshot all
+	// candidates unless the caller already chose a specific folder.
 	before := map[string]os.FileInfo{}
-	_, err = scanSession(fs.Job{}, home, id, before)
-	return sessionProof{session: id, before: before, invalid: err != nil}, func() { resuming.Delete(key) }, nil
-}
-
-func sessionInstall(job fs.Job, home, session string) string {
-	id, _ := scanSession(job, home, session, nil)
-	return id
+	_, err = (sessionProof{data: p.data}).scanSession(fs.Job{}, home, id, before)
+	p.session, p.before, p.invalid = id, before, err != nil
+	return func() { resuming.Delete(key) }, nil
 }
 
 func (p sessionProof) installation(job fs.Job, home, session string) string {
-	if p.session == "" {
-		return sessionInstall(job, home, session)
-	}
-	if p.invalid || p.session != session {
-		return ""
-	}
-	now := map[string]os.FileInfo{}
-	id, err := scanSession(job, home, session, now)
-	if err != nil {
-		return ""
-	}
-	for path, info := range now {
-		old := p.before[path]
-		if old == nil || !os.SameFile(old, info) || old.Size() != info.Size() || !old.ModTime().Equal(info.ModTime()) {
-			return id
+	var files map[string]os.FileInfo
+	if p.session != "" {
+		if p.invalid || p.session != session {
+			return ""
 		}
+		files = make(map[string]os.FileInfo)
 	}
-	return ""
+	id, _ := p.scanSession(job, home, session, files)
+	return id
 }
 
-func scanSession(job fs.Job, home, session string, files map[string]os.FileInfo) (string, error) {
+func (p sessionProof) scanSession(job fs.Job, home, session string, files map[string]os.FileInfo) (string, error) {
 	if !sessionName.MatchString(session) || !filepath.IsLocal(session) {
 		return "", os.ErrInvalid
 	}
@@ -86,9 +80,9 @@ func scanSession(job fs.Job, home, session string, files map[string]os.FileInfo)
 	if err != nil {
 		return "", err
 	}
-	var match string
+	var matches []string
 	for _, entry := range entries {
-		if !entry.IsDir() || !collectorData.MatchString(entry.Name()) {
+		if !entry.IsDir() || !collectorData.MatchString(entry.Name()) || (p.data != "" && entry.Name() != p.data) {
 			continue
 		}
 		folder, err := data.OpenRoot(entry.Name())
@@ -101,11 +95,11 @@ func scanSession(job fs.Job, home, session string, files map[string]os.FileInfo)
 			folder.Close()
 			continue
 		}
-		if err != nil || !info.IsDir() || match != "" {
+		if err != nil || !info.IsDir() {
 			folder.Close()
 			return "", os.ErrInvalid
 		}
-		match = entry.Name()
+		matches = append(matches, entry.Name())
 		if files != nil {
 			err = iofs.WalkDir(folder.FS(), filepath.ToSlash(path), func(name string, d iofs.DirEntry, err error) error {
 				if errors.Is(err, iofs.ErrNotExist) && name != filepath.ToSlash(path) {
@@ -124,7 +118,7 @@ func scanSession(job fs.Job, home, session string, files map[string]os.FileInfo)
 						return err
 					}
 					if info.Mode().IsRegular() {
-						files[match+"/"+name] = info
+						files[entry.Name()+"/"+name] = info
 					}
 				}
 				return nil
@@ -135,8 +129,34 @@ func scanSession(job fs.Job, home, session string, files map[string]os.FileInfo)
 			return "", err
 		}
 	}
-	if match == "" {
+	if len(matches) == 0 {
 		return "", nil
+	}
+	match := matches[0]
+	if len(matches) > 1 {
+		match = strings.NewReplacer("@", "-", ".", "-").Replace(p.plugin)
+		if !pluginID.MatchString(p.plugin) || !slices.Contains(matches, match) {
+			if p.launch != nil {
+				p.launch.Ambiguous = matches
+			}
+			return "", nil
+		}
+	}
+	if p.before != nil {
+		changed := false
+		for path, info := range files {
+			if !strings.HasPrefix(path, match+"/") {
+				continue
+			}
+			old := p.before[path]
+			if old == nil || !os.SameFile(old, info) || old.Size() != info.Size() || !old.ModTime().Equal(info.ModTime()) {
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			return "", nil
+		}
 	}
 	return job.CollectorInstallID(installID(data, match)), nil
 }

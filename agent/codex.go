@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
+	"github.com/FancysauceAI/sauce-development-kit-go/internal/worker"
 )
 
 // Codex uses the local app server and discovers trusted collector hooks.
@@ -49,6 +50,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 		return result, errors.New("agent: expected a collector plugin ID or an absolute managed hook path")
 	}
 	var cleanup error
+	ctx, launch := worker.Prepare(ctx)
 	step.DeferLaunch = true
 	result.Batch, err = job.Codex(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		ctx, cancel := w.runContext(ctx)
@@ -85,13 +87,13 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 			args = append(args, "-c", "openai_base_url="+strconv.Quote(w.BaseURL))
 		}
 		srv := server{sandbox: a.Sandbox, tier: a.ServiceTier, schema: schema}
+		srv.proof = sessionProof{data: w.CollectorData, launch: launch}
 		if collecting(job) && w.Resume != "" {
-			proof, release, err := beginResume(home, w.Resume)
+			release, err := srv.proof.beginResume(home, w.Resume)
 			if err != nil {
 				return ids, err
 			}
 			defer release()
-			srv.proof = proof
 		}
 		var turnErr error
 		turnErr, cleanup = w.executeTurn(ctx, "codex", args, env, func(s stream) error {
@@ -207,6 +209,9 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			}
 			hooks = nil
 		}
+	}
+	if h := hooks["sessionStart"]; h.Source == "plugin" {
+		s.proof.plugin = h.PluginID
 	}
 	input := []any{map[string]any{"type": "text", "text": prompt, "text_elements": []any{}}}
 	turnParams := map[string]any{"threadId": thread, "input": input}

@@ -28,7 +28,7 @@ func TestClaudeUnverifiedSession(t *testing.T) {
 			case "hooks off":
 				init = "read\n" + init[strings.Index(init, `{"type":"system","subtype":"init"`):]
 			case "two collectors":
-				init = claudeInit
+				init = strings.Replace(claudeInit, "@test.market", "@other", 1)
 				markSession(t, home, "fancysauce-savings-nightly-test", "session")
 			}
 			put(t, "dialogue", claudeStart+init+claudeDone)
@@ -39,6 +39,9 @@ func TestClaudeUnverifiedSession(t *testing.T) {
 			preflight := `read
 {"type":"control_response","response":{"request_id":"collector","subtype":"success","response":{"plugins":` + installedClaude + `}}}
 `
+			if tc == "two collectors" {
+				preflight = strings.Replace(preflight, "@test.market", "@other", 1)
+			}
 			put(t, "dialogue", claudeStart+preflight+init+claudeDone)
 			if _, err := (Claude{Worker: Worker{RequireCollector: true}}).Run(t.Context(), testJob(t, "override", nil), step, "hello"); err == nil {
 				t.Fatal("strict accepted missing proof")
@@ -59,6 +62,7 @@ func TestCodexUnverifiedSession(t *testing.T) {
 				dialogue = strings.Replace(dialogue, "collect\n", "", 1)
 			case "two collectors":
 				markSession(t, home, "fancysauce-savings-staging-test", "thread")
+				dialogue = strings.ReplaceAll(dialogue, "@test", "@other")
 			case "missing completion":
 				lines := strings.Split(dialogue, "\n")
 				for i, line := range lines {
@@ -86,7 +90,7 @@ func TestSessionDirectoryBoundary(t *testing.T) {
 	job := testJob(t, "", nil)
 	markSession(t, home, "unrelated", "session")
 	markSession(t, home, "fancysauce-savings-test", "other")
-	if sessionInstall(job, home, "./other") != "" || sessionInstall(job, home, "session") != "" {
+	if (sessionProof{}).installation(job, home, "./other") != "" || (sessionProof{}).installation(job, home, "session") != "" {
 		t.Fatal("accepted unrelated or redirected session")
 	}
 	sibling := filepath.Join(home, "plugins/data/fancysauce-savings-inline")
@@ -94,11 +98,11 @@ func TestSessionDirectoryBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	put(t, filepath.Join(sibling, "install.json"), `{"install_id":"wrong"}`)
-	if err := os.Symlink("../unrelated/state", filepath.Join(sibling, "state")); err == nil && sessionInstall(job, home, "session") != "" {
+	if err := os.Symlink("../unrelated/state", filepath.Join(sibling, "state")); err == nil && (sessionProof{}).installation(job, home, "session") != "" {
 		t.Fatal("followed a sibling plugin's state")
 	}
 	dir := filepath.Join(home, "plugins/data/fancysauce-savings-test/state/sessions")
-	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "session")); err == nil && sessionInstall(job, home, "session") != "" {
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "session")); err == nil && (sessionProof{}).installation(job, home, "session") != "" {
 		t.Fatal("followed a session symlink")
 	}
 }
@@ -148,7 +152,7 @@ func TestLinkedPluginData(t *testing.T) {
 			if err := os.Symlink(filepath.Join(target, rel), link); err != nil {
 				t.Skip(err)
 			}
-			if got := sessionInstall(testJob(t, "", nil), home, "session"); got != "install" {
+			if got := (sessionProof{}).installation(testJob(t, "", nil), home, "session"); got != "install" {
 				t.Fatalf("got installation %q", got)
 			}
 		})

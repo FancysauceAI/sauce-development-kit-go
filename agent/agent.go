@@ -43,6 +43,8 @@ type Worker struct {
 	Ephemeral bool
 	// RequireCollector checks the collector before prompting and verifies the session after startup.
 	RequireCollector bool
+	// CollectorData selects one collector folder name under the CLI's plugins/data.
+	CollectorData string
 }
 
 // Result keeps the provider output separate from the batch. Only Batch is
@@ -65,6 +67,9 @@ type Result struct {
 }
 
 func (w Worker) validate() (Worker, error) {
+	if w.CollectorData != "" && (!collectorData.MatchString(w.CollectorData) || !filepath.IsLocal(w.CollectorData)) {
+		return w, errors.New("agent: expected a collector folder name under plugins/data")
+	}
 	if w.Resume != "" && (w.Ephemeral || !sessionName.MatchString(w.Resume) || !filepath.IsLocal(w.Resume)) {
 		return w, errors.New("agent: resume requires a persistent session ID")
 	}
