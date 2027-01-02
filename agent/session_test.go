@@ -135,3 +135,22 @@ func TestManagedCodexDiscovery(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkedPluginData(t *testing.T) {
+	for _, rel := range []string{"plugins", "plugins/data"} {
+		t.Run(rel, func(t *testing.T) {
+			home, target := t.TempDir(), t.TempDir()
+			markSession(t, target, "fancysauce-savings-test", "session")
+			link := filepath.Join(home, rel)
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(target, rel), link); err != nil {
+				t.Skip(err)
+			}
+			if got := sessionInstall(testJob(t, "", nil), home, "session"); got != "install" {
+				t.Fatalf("got installation %q", got)
+			}
+		})
+	}
+}

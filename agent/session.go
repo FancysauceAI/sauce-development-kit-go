@@ -20,12 +20,11 @@ func sessionInstall(job fs.Job, home, session string) string {
 	if !sessionName.MatchString(session) || !filepath.IsLocal(session) {
 		return ""
 	}
-	root, err := os.OpenRoot(home)
+	dir, err := filepath.EvalSymlinks(filepath.Join(home, "plugins", "data"))
 	if err != nil {
 		return ""
 	}
-	defer root.Close()
-	data, err := root.OpenRoot(filepath.Join("plugins", "data"))
+	data, err := os.OpenRoot(dir)
 	if err != nil {
 		return ""
 	}
