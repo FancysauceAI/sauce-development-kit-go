@@ -89,7 +89,9 @@ func TestClaudeMatchesTopLevelRequests(t *testing.T) {
 	)
 	var out Result
 	var ids fs.Result
-	if err := (claudeSession{job: testJob(t, "install", nil)}).turn(s, "prompt", &out, &ids); err != nil {
+	home := t.TempDir()
+	markSession(t, home, "fancysauce-savings-inline", "session")
+	if err := (claudeSession{job: testJob(t, "install", nil), config: home}).turn(s, "prompt", &out, &ids); err != nil {
 		t.Fatal(err)
 	}
 	if out.Text != "hello" || !json.Valid(out.Native) || ids.SessionID != "session" || !slices.Equal(ids.Requests, []fs.Request{{RequestID: "req-a"}}) {
@@ -100,6 +102,7 @@ func TestClaudeMatchesTopLevelRequests(t *testing.T) {
 func TestCodexTurn(t *testing.T) {
 	const plugin = "fancysauce-savings@test"
 	root := t.TempDir()
+	markSession(t, root, "fancysauce-savings-test", "thread")
 	path := filepath.Join(root, "hooks.json")
 	command := `node "` + filepath.Join(root, "dist/agents/codex/collect.mjs") + `"`
 	makeHook := func(name string) hook {
@@ -145,7 +148,7 @@ func TestCodexTurn(t *testing.T) {
 			s, writes := script(lines...)
 			var out Result
 			var ids fs.Result
-			err := (&server{stream: s}).turn(Worker{Model: "test", Dir: root, RequireCollector: true}, codexCollector{plugin: plugin, job: testJob(t, "install", nil)}, "private", tc.name != "raw events disabled", &out, &ids)
+			err := (&server{stream: s}).turn(Worker{Model: "test", Dir: root, RequireCollector: true}, codexCollector{plugin: plugin, home: root, job: testJob(t, "install", nil)}, "private", tc.name != "raw events disabled", &out, &ids)
 			if (err != nil) != tc.reject || strings.Contains(writes.String(), `"private"`) == tc.withhold {
 				t.Fatalf("error or prompt mismatch: %v", err)
 			}

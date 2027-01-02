@@ -142,7 +142,7 @@ if err != nil {
 job := factory.Job(runID)
 ```
 
-The SDK discovers the loaded collector's installation. `Deployment.InstallID` can override it. With no verified collector, the worker runs and the SDK warns once per CLI per client and reports the step without collector evidence. Set `Worker.RequireCollector` to fail before sending the prompt if verification fails.
+The SDK discovers the loaded collector's installation. `Deployment.InstallID` can override it. With no verified collector, the worker runs and the SDK warns once per CLI per client and reports the step without collector evidence. Set `Worker.RequireCollector` to require preflight checks before the prompt and session ownership checks after startup.
 
 The SDK queues a `running` event before starting the worker and reports verified sessions and requests as they arrive. It groups progress updates for up to a second. Completion, failure or cancellation queues the final event. Delivery runs in the background. The returned `Batch` includes all records, including those already delivered.
 

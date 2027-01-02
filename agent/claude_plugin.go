@@ -159,8 +159,6 @@ type claudePlugin struct {
 	Name, Path, Source string
 }
 
-var unsafePluginChar = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
-
 func (c claudeSession) collector(plugins []claudePlugin) claudePlugin {
 	var found claudePlugin
 	for _, p := range plugins {
@@ -169,18 +167,6 @@ func (c claudeSession) collector(plugins []claudePlugin) claudePlugin {
 		}
 		if found.Name != "" || p.Path == "" || (c.plugin.Path != "" && c.plugin != (staged{p.Name, p.Path})) {
 			return claudePlugin{} // Ambiguous or unexpected collector.
-		}
-		if p.Source == "" {
-			p.Source = p.Name + "@inline"
-			// Older init frames may only report a marketplace cache path.
-			dir := filepath.Dir(p.Path)
-			market := filepath.Dir(dir)
-			if filepath.Base(dir) == p.Name && filepath.Base(filepath.Dir(market)) == "cache" {
-				p.Source = p.Name + "@" + filepath.Base(market)
-			}
-		}
-		if !strings.HasPrefix(p.Source, p.Name+"@") || p.Source == p.Name+"@" {
-			return claudePlugin{}
 		}
 		found = p
 	}

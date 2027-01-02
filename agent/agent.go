@@ -34,7 +34,7 @@ type Worker struct {
 	MCPServers map[string]map[string]any `json:"-"`
 	// Ephemeral disables session persistence.
 	Ephemeral bool
-	// RequireCollector fails before prompting if the collector cannot be verified.
+	// RequireCollector checks the collector before prompting and verifies the session after startup.
 	RequireCollector bool
 }
 
@@ -130,30 +130,6 @@ func (w Worker) environment(extra []string) []string {
 		env = append(env, "USERPROFILE="+w.Home)
 	}
 	return append(env, extra...)
-}
-
-func installID(dir, name string) string {
-	if name == "" {
-		return ""
-	}
-	path := filepath.Join(dir, "plugins", "data", name, "install.json")
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
-		return ""
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer file.Close()
-	var data struct {
-		ID string `json:"install_id"`
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, (64<<10)+1))
-	if err != nil || len(raw) > 64<<10 || json.Unmarshal(raw, &data) != nil {
-		return ""
-	}
-	return data.ID
 }
 
 type stream struct {

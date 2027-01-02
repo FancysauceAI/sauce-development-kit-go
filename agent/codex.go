@@ -150,15 +150,6 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			}
 			hooks = nil
 		}
-		if hooks != nil {
-			ids.InstallID = collector.installation(hooks)
-			if ids.InstallID != "" {
-				fs.ReportProgress(s.ctx, fs.Result{InstallID: ids.InstallID, SessionID: thread})
-			}
-			if w.RequireCollector && ids.InstallID == "" {
-				return errors.New("agent: missing Codex collector installation")
-			}
-		}
 	}
 	input := []any{map[string]any{"type": "text", "text": prompt, "text_elements": []any{}}}
 	started, err := s.request("turn/start", map[string]any{"threadId": thread, "input": input})
@@ -209,10 +200,15 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 				continue
 			}
 			completed[r.EventName] = true
+			if r.EventName == "sessionStart" {
+				ids.InstallID = sessionInstall(collector.job, collector.home, thread)
+				if ids.InstallID != "" {
+					fs.ReportProgress(s.ctx, fs.Result{InstallID: ids.InstallID, SessionID: thread})
+				}
+			}
 		case "rawResponse/completed":
 			if rawEvents && p.TurnID == turn {
 				responses.add(turn, p.ResponseID, p.Usage)
-
 			}
 		case "thread/tokenUsage/updated":
 			if rawEvents && p.TurnID == turn {
@@ -245,7 +241,10 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			}
 			if hooks != nil {
 				if ids.InstallID == "" {
-					ids.InstallID = collector.installation(hooks)
+					ids.InstallID = sessionInstall(collector.job, collector.home, thread)
+				}
+				if ids.InstallID == "" && w.RequireCollector {
+					return errors.New("agent: unverified Codex collector session")
 				}
 				if ids.InstallID != "" {
 					ids.NoCollector = false

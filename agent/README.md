@@ -27,7 +27,7 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Worker.MCPServers` | Map server names to CLI-native configs. Nil uses CLI settings. Claude uses strict MCP config. Codex receives `mcp_servers` on thread start and supports per-server `enabled_tools` and `disabled_tools`. |
 | `Worker.Timeout` | Zero leaves the deadline to the caller’s context. A positive duration sets an additional limit. |
 | `Worker.Ephemeral` | Disable local session persistence. This can prevent usage collection. |
-| `Worker.RequireCollector` | Require a verified collector and installation before sending the prompt. |
+| `Worker.RequireCollector` | Require the available preflight checks and proof for the actual session. |
 | `Claude.ConfigDir` | Override `CLAUDE_CONFIG_DIR`, normally `~/.claude`. |
 | `Claude.SettingSources` | Choose setting sources such as `user`, `project` and `local`. Nil keeps defaults. An empty slice selects none. |
 | `Claude.PluginDirs` | Add local plugins. The SDK stages only recognized hooks from a local collector bundle and skips it if a collector is already enabled. |
@@ -70,7 +70,7 @@ Use a trusted, immutable Claude collector bundle. The SDK checks the Go launcher
 
 ## Collection and delivery
 
-The SDK checks Claude's loaded plugins or the Codex directory and thread hook lists. It reads `install.json` from the matching plugin data folder. If the file is missing, the SDK checks again at the end of the turn so a first session can count. Strict mode needs the ID up front. `Deployment.InstallID` overrides the ID only. It cannot make a missing or untrusted collector valid.
+Before sending the prompt, strict mode checks Claude's loaded collector or Codex's trusted directory and thread hooks. Only after session startup can the SDK verify that exactly one collector data folder contains `state/sessions/<session id>`. It reads that folder's `install.json` and checks again at turn end if needed. Strict mode returns an error if proof is missing or ambiguous, even when the prompt has already been sent. `Deployment.InstallID` overrides the ID only. It cannot establish session ownership or grant hook trust.
 
 A missing, ambiguous or unverified collector triggers one warning per CLI per client. The SDK sends the step without launch evidence, session links or provider IDs. Failures in unrelated hooks do not invalidate the collector. Strict mode can also return a runtime error if the collector changes or fails after startup. Local transcripts and rollouts can contain prompts and answers. Set an appropriate retention policy.
 

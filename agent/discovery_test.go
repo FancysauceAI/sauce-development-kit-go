@@ -28,7 +28,8 @@ func verifyClaim(t *testing.T, out Result, err error, id string) {
 
 const installedClaude = `[{"name":"fancysauce-savings","source":"fancysauce-savings@test.market","path":"plugin"}]`
 const claudeInit = `read
-{"type":"system","subtype":"hook_response","plugin_name":"other","outcome":"error"}
+collect
+{"type":"system","subtype":"hook_response","outcome":"error"}
 {"type":"system","subtype":"init","session_id":"session","plugins":` + installedClaude + `}
 `
 
@@ -63,7 +64,7 @@ func TestClaudeInlineAndFirstInstall(t *testing.T) {
 	}
 	put(t, "install-path", file)
 	put(t, "installed", "[]")
-	init := strings.NewReplacer("@test.market", "@inline", `"path":"plugin"`, `"path":"$STAGED"`).Replace(claudeInit)
+	init := strings.NewReplacer("collect\n", "inline\n", "@test.market", "@inline", `"path":"plugin"`, `"path":"$STAGED"`).Replace(claudeInit)
 	put(t, "dialogue", strings.Replace(claudeStart, `"response":{}`, `"response":{"plugins_applied":true}`, 1)+init+"install\n"+claudeDone)
 	a := Claude{Worker: Worker{Ephemeral: true, MCPServers: map[string]map[string]any{}}, ConfigDir: config, PluginDirs: []string{dir, dir}, Tools: []string{}, SettingSources: []string{}, MaxTurns: 1}
 	out, err := a.Run(t.Context(), testJob(t, "", nil), step, "hello")
@@ -80,7 +81,7 @@ func TestClaudeStrictWithholdsPrompt(t *testing.T) {
 {"type":"control_response","response":{"request_id":"collector","subtype":"success","response":{"plugins":%s}}}
 read
 `
-	for _, plugins := range []string{"[]", installedClaude} {
+	for _, plugins := range []string{"[]", `[{"name":"other","path":"other"}]`} {
 		put(t, "dialogue", claudeStart+fmt.Sprintf(reply, plugins))
 		a := Claude{Worker: Worker{RequireCollector: true}}
 		out, err := a.Run(t.Context(), testJob(t, "", nil), step, "withhold")
@@ -101,7 +102,8 @@ func codexDialogue(t *testing.T, trust string) string {
 	data, _ := json.Marshal(hooks)
 	list := `"result":{"data":[{"hooks":` + string(data) + `,"errors":[{"path":"other"}]}]}}` + "\n"
 	s := codexStart + `{"id":2,` + list + codexThread + `{"id":4,` + list + codexTurn
-	s += `{"method":"hook/completed","params":{"threadId":"thread","turnId":"turn","run":{"source":"plugin","sourcePath":"other","eventName":"stop","status":"failed"}}}
+	s += `collect
+{"method":"hook/completed","params":{"threadId":"thread","turnId":"turn","run":{"source":"plugin","sourcePath":"other","eventName":"stop","status":"failed"}}}
 `
 	for _, h := range hooks {
 		raw, _ := json.Marshal(h)
@@ -113,8 +115,9 @@ func codexDialogue(t *testing.T, trust string) string {
 
 func TestCodexCollectorDiscovery(t *testing.T) {
 	terminal(t)
-	file := filepath.Join(os.Getenv("CODEX_HOME"), "plugins", "data", "fancysauce-savings", "install.json")
+	file := filepath.Join(os.Getenv("CODEX_HOME"), "plugins", "data", "fancysauce-savings-test", "install.json")
 	put(t, file, `{"install_id":"discovered"}`)
+	put(t, filepath.Join(os.Getenv("CODEX_HOME"), "plugins/data/fancysauce-savings/install.json"), `{"install_id":"stale"}`)
 	put(t, "dialogue", codexDialogue(t, "trusted"))
 	for _, override := range []string{"", "override"} {
 		want := override
@@ -159,7 +162,7 @@ func TestConcurrentAgents(t *testing.T) {
 	terminal(t)
 	job := testJob(t, "", nil)
 	put(t, filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "plugins/data/fancysauce-savings-test-market/install.json"), `{"install_id":"one"}`)
-	put(t, filepath.Join(os.Getenv("CODEX_HOME"), "plugins/data/fancysauce-savings/install.json"), `{"install_id":"two"}`)
+	put(t, filepath.Join(os.Getenv("CODEX_HOME"), "plugins/data/fancysauce-savings-test/install.json"), `{"install_id":"two"}`)
 	var wg sync.WaitGroup
 	for i := range 4 {
 		dir := t.TempDir()
@@ -213,7 +216,7 @@ func TestDefaultConfigFolders(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	home := os.Getenv("HOME")
 	put(t, filepath.Join(home, ".claude/plugins/data/fancysauce-savings-test-market/install.json"), `{"install_id":"one"}`)
-	put(t, filepath.Join(home, ".codex/plugins/data/fancysauce-savings/install.json"), `{"install_id":"two"}`)
+	put(t, filepath.Join(home, ".codex/plugins/data/fancysauce-savings-test/install.json"), `{"install_id":"two"}`)
 	job := testJob(t, "", nil)
 	init := strings.Replace(claudeInit, `"source":"fancysauce-savings@test.market","path":"plugin"`, `"path":"plugins/cache/test.market/fancysauce-savings/1"`, 1)
 	put(t, "dialogue", claudeStart+init+claudeDone)

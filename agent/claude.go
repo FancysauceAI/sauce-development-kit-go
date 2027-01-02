@@ -126,15 +126,14 @@ type claudeSession struct {
 }
 
 type claudeFrame struct {
-	Type, Subtype, Result, Outcome string
-	SessionID                      string          `json:"session_id"`
-	RequestID                      string          `json:"request_id"`
-	PluginName                     string          `json:"plugin_name"`
-	Parent                         json.RawMessage `json:"parent_tool_use_id"`
-	Error                          bool            `json:"is_error"`
-	Plugins                        []claudePlugin
-	Request                        struct{ Subtype string }
-	Response                       struct {
+	Type, Subtype, Result string
+	SessionID             string          `json:"session_id"`
+	RequestID             string          `json:"request_id"`
+	Parent                json.RawMessage `json:"parent_tool_use_id"`
+	Error                 bool            `json:"is_error"`
+	Plugins               []claudePlugin
+	Request               struct{ Subtype string }
+	Response              struct {
 		RequestID string `json:"request_id"`
 		Subtype   string
 		Response  struct {
@@ -142,14 +141,6 @@ type claudeFrame struct {
 			Plugins []claudePlugin
 		}
 	}
-}
-
-func (c claudeSession) installation(plugin claudePlugin) string {
-	if plugin.Name == "" {
-		return ""
-	}
-	name := unsafePluginChar.ReplaceAllString(plugin.Source, "-")
-	return c.job.CollectorInstallID(installID(c.config, name))
 }
 
 func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result) error {
@@ -165,7 +156,7 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 	}
 	waiting := "startup"
 	var verified, loaded claudePlugin
-	var failedHook bool
+	var rejected bool
 	for {
 		var f claudeFrame
 		raw, err := s.read(&f)
@@ -179,7 +170,7 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 				return errors.New("agent: invalid Claude initialization")
 			}
 			if waiting == "startup" && c.plugin.Path != "" && !r.Response.Applied {
-				failedHook = true
+				rejected = true
 				if c.strict {
 					return errors.New("agent: Claude did not confirm the plugin")
 				}
@@ -193,9 +184,8 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 			}
 			if c.strict {
 				verified = c.collector(r.Response.Plugins)
-				ids.InstallID = c.installation(verified)
-				if ids.InstallID == "" {
-					return errors.New("agent: missing Claude collector or installation")
+				if verified.Name == "" {
+					return errors.New("agent: missing Claude collector")
 				}
 			}
 			waiting = ""
@@ -212,13 +202,6 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 				return err
 			}
 		case "system":
-			if f.Subtype == "hook_response" && f.Outcome != "success" && pluginName.MatchString(f.PluginName) {
-				failedHook = true
-				ids.NoCollector = true
-				if c.strict {
-					return errors.New("agent: Claude collector hook failed")
-				}
-			}
 			if f.Subtype == "init" {
 				if waiting != "" || f.SessionID == "" || out.SessionID != "" {
 					return errors.New("agent: invalid Claude session")
@@ -229,13 +212,12 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 				}
 				if c.job.FactoryAttributionEnabled() {
 					loaded = c.collector(f.Plugins)
-					id := c.installation(loaded)
-					if c.strict && (loaded != verified || id != ids.InstallID) {
+					if c.strict && loaded != verified {
 						return errors.New("agent: Claude collector changed during startup")
 					}
-					ids.InstallID = id
-					ids.NoCollector = failedHook || id == ""
-					if loaded.Name != "" {
+					if loaded.Name != "" && !rejected {
+						ids.InstallID = sessionInstall(c.job, c.config, out.SessionID)
+						ids.NoCollector = ids.InstallID == ""
 						ids.SessionID = out.SessionID
 						fs.ReportProgress(s.ctx, *ids)
 					}
@@ -253,10 +235,13 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 			if out.SessionID == "" || f.SessionID != out.SessionID {
 				return errors.New("agent: mismatched Claude result session")
 			}
-			if loaded.Name != "" && !failedHook && ids.InstallID == "" {
+			if ids.SessionID != "" && ids.InstallID == "" {
 				// The first run can create install.json during a hook.
-				ids.InstallID = c.installation(loaded)
+				ids.InstallID = sessionInstall(c.job, c.config, out.SessionID)
 				ids.NoCollector = ids.InstallID == ""
+			}
+			if c.strict && ids.NoCollector {
+				return errors.New("agent: unverified Claude collector session")
 			}
 			out.Native = slices.Clone(raw)
 			out.Text = f.Result

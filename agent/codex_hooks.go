@@ -66,8 +66,8 @@ func (c codexCollector) command(h hook) bool {
 	if h.Command == `node "`+filepath.Join(root, "dist/agents/codex/collect.mjs")+`"` {
 		return true
 	}
-	return (h.Command == `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent codex` ||
-		h.Command == `bash "`+filepath.Join(root, goLauncher)+`" collect --agent codex`) && checkGoBundle(root) == nil
+	return h.Command == `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent codex` ||
+		h.Command == `bash "`+filepath.Join(root, goLauncher)+`" collect --agent codex`
 }
 
 func (r codexReply) required(collector codexCollector) (map[string]hook, error) {
@@ -123,9 +123,4 @@ func (r codexReply) required(collector codexCollector) (map[string]hook, error) 
 		}
 	}
 	return found, nil
-}
-
-func (c codexCollector) installation(hooks map[string]hook) string {
-	name, _, _ := strings.Cut(hooks["sessionStart"].PluginID, "@")
-	return c.job.CollectorInstallID(installID(c.home, name))
 }

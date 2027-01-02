@@ -93,6 +93,19 @@ func fakeCLI() {
 			if strings.Contains(in.Text(), `"plugins":`) {
 				_ = json.Unmarshal(in.Bytes(), &start)
 			}
+		case "collect", "inline":
+			home, name, id := os.Getenv("CLAUDE_CONFIG_DIR"), "fancysauce-savings-test-market", "session"
+			if strings.TrimSpace(line) == "inline" {
+				name = "fancysauce-savings-inline"
+			}
+			if filepath.Base(os.Args[0]) == "codex" {
+				home, name, id = os.Getenv("CODEX_HOME"), "fancysauce-savings-test", "thread"
+			} else if home == "" {
+				home = filepath.Join(os.Getenv("HOME"), ".claude")
+			}
+			if err := os.MkdirAll(filepath.Join(home, "plugins", "data", name, "state", "sessions", id), 0700); err != nil {
+				panic(err)
+			}
 		case "hold":
 			for {
 				if _, err := os.Stat("release"); err == nil {

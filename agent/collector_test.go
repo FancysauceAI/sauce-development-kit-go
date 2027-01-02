@@ -106,7 +106,8 @@ func TestCodexGoPlugin(t *testing.T) {
 
 func TestCodexManaged(t *testing.T) {
 	const path = "/etc/codex/hooks/fancysauce-nightly.sh"
-	c := codexCollector{managed: path, job: testJob(t, "install", nil)}
+	c := codexCollector{managed: path, job: testJob(t, "install", nil), home: t.TempDir()}
+	markSession(t, c.home, "fancysauce-savings-nightly-test", "01a0f8c5-f490-7ab0-89e3-a1392861f0f5")
 	if !c.valid() || (codexCollector{managed: path, plugin: "fancysauce-savings@test"}).valid() || (codexCollector{managed: "relative"}).valid() {
 		t.Fatal("ambiguous collector")
 	}
