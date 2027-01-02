@@ -106,6 +106,8 @@ func fakeCLI() {
 			if err := os.MkdirAll(filepath.Join(home, "plugins", "data", name, "state", "sessions", id), 0700); err != nil {
 				panic(err)
 			}
+		case "large":
+			fmt.Printf(`{"type":"user","method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"image","data":"%s"}}}`+"\n", strings.Repeat("a", 5<<20))
 		case "hold":
 			for {
 				if _, err := os.Stat("release"); err == nil {
@@ -449,5 +451,18 @@ func TestCodexEmptyMCPServers(t *testing.T) {
 	put(t, "dialogue", strings.Replace(codexMCP, `"config":`, `"missing":`, 1))
 	if _, err := a.Run(t.Context(), job, step, "withhold"); err == nil {
 		t.Fatal("accepted missing config")
+	}
+}
+
+func TestLargeToolFrame(t *testing.T) {
+	terminal(t)
+	job := testJob(t, "", nil)
+	put(t, "dialogue", strings.Replace(claudePlain, claudeDone, "large\n"+claudeDone, 1))
+	if out, err := (Claude{}).Run(t.Context(), job, step, "hello"); err != nil || out.Text != "done" {
+		t.Fatal(err)
+	}
+	put(t, "dialogue", strings.Replace(codexPlain, `{"id":5,`, "large\n"+`{"id":5,`, 1))
+	if out, err := (Codex{}).Run(t.Context(), job, step, "hello"); err != nil || out.Text != "done" {
+		t.Fatal(err)
 	}
 }

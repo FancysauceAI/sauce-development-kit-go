@@ -7,7 +7,7 @@ build, buildErr := (agent.Claude{}).Run(ctx, job, fancysauce.Step{Name: "build"}
 review, reviewErr := (agent.Codex{}).Run(ctx, job, fancysauce.Step{Name: "review"}, prompt)
 ```
 
-Import `github.com/FancysauceAI/sauce-development-kit-go/agent`. Each call starts in the current folder with the user's home, CLI login, settings, plugins, skills, MCP servers, model and tools. Use a trusted workspace. Tools and hooks that already have permission can run. Claude disables interactive permission prompts. The SDK declines Codex approval requests and returns empty answers to input requests so the turn can continue.
+Import `github.com/FancysauceAI/sauce-development-kit-go/agent`. Each call starts in the current folder with the user's home, CLI login, settings, plugins, skills, MCP servers, model and tools. Use a trusted workspace. Each CLI protocol frame is limited to 64 MiB. Tools and hooks that already have permission can run. Claude disables interactive permission prompts. The SDK declines Codex approval requests and returns empty answers to input requests so the turn can continue.
 
 **The process environment is filtered.** The SDK passes `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL` and `TMPDIR` when available. This preserves program lookup and the macOS keychain user. Linux also gets `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for login services. Windows gets `USERPROFILE`, `SYSTEMROOT`, `PATHEXT`, `TEMP` and `TMP`. Each CLI gets its own config directory and the SDK's runtime and factory variables. Provider keys, proxy settings and variables needed by custom tools must be supplied explicitly. Keep the SDK key in the coordinator.
 

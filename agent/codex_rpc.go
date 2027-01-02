@@ -43,7 +43,7 @@ func (s *server) request(method string, params any) (*codexReply, error) {
 		if f.ID == nil {
 			if method == "turn/start" || f.Method == "hook/completed" {
 				s.buffered += size
-				if s.buffered > 4<<20 || len(s.early) >= 128 {
+				if s.buffered > maxFrame || len(s.early) >= 128 {
 					return nil, errors.New("agent: excessive early Codex notifications")
 				}
 				s.early = append(s.early, f)

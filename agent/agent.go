@@ -132,6 +132,8 @@ func (w Worker) environment(extra []string) []string {
 	return append(env, extra...)
 }
 
+const maxFrame = 64 << 20
+
 type stream struct {
 	ctx   context.Context
 	input io.WriteCloser
@@ -178,7 +180,7 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	}
 	stop := context.AfterFunc(ctx, func() { input.Close(); output.Close() })
 	lines := bufio.NewScanner(output)
-	lines.Buffer(make([]byte, 64<<10), 4<<20)
+	lines.Buffer(make([]byte, 64<<10), maxFrame)
 	err = run(stream{ctx, input, lines})
 	stop()
 	input.Close()
