@@ -104,6 +104,10 @@ func (w Worker) configDir(key, override, folder string) (string, error) {
 	if override == "" {
 		return filepath.Join(w.Home, folder), nil
 	}
+	// Claude uses the original spelling of an absolute path for its login.
+	if filepath.IsAbs(override) {
+		return override, nil
+	}
 	return filepath.Abs(override)
 }
 

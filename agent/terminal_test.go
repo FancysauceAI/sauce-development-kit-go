@@ -198,7 +198,7 @@ func terminal(t *testing.T) map[string]string {
 	path, home := fakeBin(t), physicalDir(t)
 	t.Chdir(physicalDir(t))
 	t.Setenv("HOME", home)
-	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "custom-claude"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "custom-claude")+"/")
 	t.Setenv("CODEX_HOME", filepath.Join(home, "custom-codex"))
 	for _, key := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "FANCYSAUCE_API_KEY", "OTHER", "EXPLICIT"} {
 		t.Setenv(key, "parent")
