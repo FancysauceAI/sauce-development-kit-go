@@ -42,7 +42,7 @@ type codexReply struct {
 		Servers map[string]json.RawMessage `json:"mcp_servers"`
 	}
 	Model, ModelProvider string
-	Thread               struct{ ID string }
+	Thread               struct{ ID, Path string }
 	Turn                 struct{ ID string }
 	Data                 []struct {
 		Hooks  []hook

@@ -96,6 +96,14 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 			srv.stream = s
 			return srv.turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
 		})
+		if r := srv.rollout; r != nil {
+			defer r.file.Close()
+			// Wait has finished, including any final rollout writes. Never
+			// invent a response ID when the server omitted usage records.
+			if !errors.Is(err, errWorkerRunning) && r.responses != nil && len(r.responses.native) == 0 && (!ids.NoCollector || job == (fs.Job{})) {
+				ids.Requests = r.requests(result.SessionID)
+			}
+		}
 		if result.Native == nil {
 			result.Native = srv.native
 		}
@@ -209,6 +217,9 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	if s.tier != "" {
 		turnParams["serviceTierForTurn"] = s.tier
 	}
+	if w.Resume != "" && rawEvents {
+		s.rollout = openRollout(s.ctx, collector.home, thread, start.Thread.Path)
+	}
 	started, err := s.request("turn/start", turnParams)
 	if err != nil {
 		return err
@@ -219,6 +230,9 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	}
 	completed := map[string]bool{}
 	responses := codexResponses{resumed: w.Resume != ""}
+	if s.rollout != nil {
+		s.rollout.turn, s.rollout.responses = turn, &responses
+	}
 	model := start.Model
 	if model == "" {
 		model = w.Model
@@ -303,6 +317,9 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			}
 			if final.ID != turn {
 				continue
+			}
+			if s.rollout != nil {
+				s.rollout.completed = final.Status == "completed"
 			}
 			out.Native = slices.Clone(p.Turn)
 			for _, item := range final.Items {

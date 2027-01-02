@@ -170,6 +170,8 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	return err
 }
 
+var errWorkerRunning = errors.New("agent: worker may still be running")
+
 const drainLimit = 2 * time.Second
 
 // A broken stdin can race a final provider error on stdout. Leave the
@@ -205,15 +207,15 @@ func stopProcess(stop func() error, exited <-chan struct{}) error {
 	select {
 	case err = <-stopped:
 	case <-limit.C:
-		return errors.New("agent: Stop timed out, worker may still be running")
+		return fmt.Errorf("Stop timed out: %w", errWorkerRunning)
 	}
 	if err != nil {
-		err = fmt.Errorf("agent: Stop failed, worker may still be running: %w", err)
+		err = fmt.Errorf("Stop failed: %w: %w", err, errWorkerRunning)
 	}
 	select {
 	case <-exited:
 		return err
 	case <-limit.C:
-		return errors.Join(err, errors.New("agent: Wait timed out, worker may still be running"))
+		return errors.Join(err, fmt.Errorf("Wait timed out: %w", errWorkerRunning))
 	}
 }

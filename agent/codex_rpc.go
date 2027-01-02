@@ -33,6 +33,7 @@ type rateWindow struct {
 	ResetsAt    int64
 }
 type server struct {
+	rollout *rollout
 	schema  *jsonschema.Schema
 	tier    string
 	proof   sessionProof

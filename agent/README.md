@@ -80,8 +80,13 @@ still lead to a successful turn.
 `Result.Usage` is keyed by model and covers only the current turn. Input
 excludes cache reads and writes. Cost is nil when unavailable. Claude reports
 per-model deltas. Codex reports request counts separately from collector
-identities, including when raw events are disabled. Resumed threads may lack
-raw response IDs because Codex does not offer the raw-event switch on resume.
+identities, including when raw events are disabled. On resume, Codex has no raw-event switch. If no raw response IDs arrive,
+the SDK uses the session rollout under the Codex home. It reads only the
+bytes appended after the turn was prepared, after the process exits, with
+an 8 MiB limit. It matches both thread and turn IDs. Missing or oversized
+rollouts leave the turn usable without request evidence. Only matching
+usage checkpoints permit an event UUID. `DisableRawEvents` also skips this
+lookup.
 
 ## Custom launchers and one-off tasks
 
