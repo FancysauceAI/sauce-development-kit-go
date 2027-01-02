@@ -33,3 +33,16 @@ echo finished > finished
 		t.Error("child survived successful turn")
 	}
 }
+
+func TestSuccessfulTurnAllowsSlowHook(t *testing.T) {
+	dir := t.TempDir()
+	w := Worker{Home: dir, Dir: dir}
+	err := w.execute(t.Context(), "/bin/sh", []string{"-c", `echo true; read line; sleep 0.8; echo done > hook`}, nil, func(s stream) error {
+		var ready bool
+		_, err := s.read(&ready)
+		return err
+	})
+	if _, stat := os.Stat(filepath.Join(dir, "hook")); err != nil || stat != nil {
+		t.Fatal("interrupted end hook", err, stat)
+	}
+}

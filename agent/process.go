@@ -24,6 +24,9 @@ type Command struct {
 // Process owns a started worker. Wait must reap the leader independently
 // of pipe reads. Stop must terminate the whole sandbox, even after Wait.
 // The SDK calls each once. Stop and pipe closes may overlap Wait and I/O.
+// Closing a pipe must unblock pending I/O. After Wait returns, the SDK
+// reads until the final frame, EOF, cancellation or a two-second drain
+// limit. A launcher relaying stdout must finish within that interval.
 type Process struct {
 	Stdin      io.WriteCloser
 	Stdout     io.ReadCloser
@@ -53,7 +56,13 @@ func startLocal(ctx context.Context, c Command) (Process, error) {
 		output.Close()
 		return Process{}, err
 	}
-	return Process{Stdin: input, Stdout: output, Wait: cmd.Wait, Stop: func() error { return stopGroup(cmd) }}, nil
+	return Process{Stdin: input, Stdout: output, Wait: cmd.Wait, Stop: func() error {
+		err := stopGroup(cmd)
+		if errors.Is(err, os.ErrProcessDone) {
+			return nil
+		}
+		return err
+	}}, nil
 }
 
 func (w Worker) execute(ctx context.Context, binary string, args, env []string, run func(stream) error) error {
@@ -83,54 +92,128 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 		if proc.Stdout != nil {
 			proc.Stdout.Close()
 		}
+		err := errors.New("agent: incomplete worker process")
 		if proc.Stop != nil {
-			_ = proc.Stop()
+			exited := make(chan struct{})
+			if proc.Wait != nil {
+				go func() { _ = proc.Wait(); close(exited) }()
+			} else {
+				close(exited)
+			}
+			err = errors.Join(err, stopProcess(proc.Stop, exited))
 		}
-		return turnError(errors.New("agent: incomplete worker process"), ProcessExit)
+		return turnError(err, ProcessExit)
 	}
 	closeInput := sync.OnceFunc(func() { proc.Stdin.Close() })
 	closeOutput := sync.OnceFunc(func() { proc.Stdout.Close() })
-	stop := sync.OnceFunc(func() { _ = proc.Stop() })
-	interrupt := context.AfterFunc(ctx, func() { closeOutput(); closeInput(); stop() })
+	closePipes := func() { closeOutput(); closeInput() }
+	interrupt := context.AfterFunc(ctx, closePipes)
 	defer interrupt()
+
 	exited, done := make(chan struct{}), make(chan struct{})
 	defer close(done)
 	var waitErr error
 	go func() {
 		waitErr = proc.Wait()
 		close(exited)
-		// A descendant can keep either pipe open after the CLI dies.
+		// The CLI can exit before a relay delivers its last frame, or
+		// leave a descendant holding a pipe open indefinitely.
 		select {
 		case <-done:
-		case <-time.After(250 * time.Millisecond):
-			closeOutput()
-			closeInput()
+		case <-time.After(drainLimit):
+			closePipes()
 		}
 	}()
 	lines := bufio.NewScanner(proc.Stdout)
 	lines.Buffer(make([]byte, 64<<10), maxFrame)
+	input := &protocolInput{writer: proc.Stdin, closeOutput: closeOutput}
 	if err = ctx.Err(); err == nil {
-		err = run(stream{ctx, proc.Stdin, lines})
+		err = run(stream{ctx, input, lines})
+	}
+	if input.timer != nil {
+		input.timer.Stop()
+	}
+	// Decide the outcome before cleanup. Cancellation may have unblocked
+	// an unfinished read, but cannot supersede a terminal provider frame.
+	var failure *TurnError
+	if err != nil && !errors.As(err, &failure) {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if input.err != nil {
+			err = errors.Join(input.err, errWorkerClosed)
+		}
 	}
 	closeInput()
 	if err == nil {
 		select {
 		case <-ctx.Done():
 		case <-exited:
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 		}
 	}
 	closeOutput()
-	stop()
-	<-exited
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
+	cleanup := stopProcess(proc.Stop, exited)
 	if errors.Is(err, errWorkerClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EPIPE) {
-		if waitErr != nil {
-			err = errors.Join(err, waitErr)
+		select {
+		case <-exited:
+			if waitErr != nil {
+				err = errors.Join(err, waitErr)
+			}
+		default:
 		}
-		return turnError(err, ProcessExit)
+		err = turnError(err, ProcessExit)
 	}
-	return turnError(err, Other)
+	err = turnError(err, Other)
+	if cleanup != nil {
+		return errors.Join(err, cleanup)
+	}
+	return err
+}
+
+const drainLimit = 2 * time.Second
+
+// A broken stdin can race a final provider error on stdout. Leave the
+// protocol reader in control, stop writing, and bound the remaining read.
+type protocolInput struct {
+	writer      io.Writer
+	closeOutput func()
+	timer       *time.Timer
+	err         error
+}
+
+func (p *protocolInput) Write(data []byte) (int, error) {
+	if p.err == nil {
+		n, err := p.writer.Write(data)
+		if err == nil && n == len(data) {
+			return n, nil
+		}
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		p.err = err
+		p.timer = time.AfterFunc(drainLimit, p.closeOutput)
+	}
+	return len(data), nil
+}
+
+func stopProcess(stop func() error, exited <-chan struct{}) error {
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	limit := time.NewTimer(time.Second)
+	defer limit.Stop()
+	var err error
+	select {
+	case err = <-stopped:
+	case <-limit.C:
+		return errors.New("agent: Stop timed out, worker may still be running")
+	}
+	if err != nil {
+		err = fmt.Errorf("agent: Stop failed, worker may still be running: %w", err)
+	}
+	select {
+	case <-exited:
+		return err
+	case <-limit.C:
+		return errors.Join(err, errors.New("agent: Wait timed out, worker may still be running"))
+	}
 }

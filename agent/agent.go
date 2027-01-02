@@ -156,7 +156,7 @@ const maxFrame = 64 << 20
 
 type stream struct {
 	ctx   context.Context
-	input io.WriteCloser
+	input io.Writer
 	lines *bufio.Scanner
 }
 

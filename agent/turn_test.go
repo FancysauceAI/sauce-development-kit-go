@@ -98,6 +98,7 @@ func TestClaudeTurnErrors(t *testing.T) {
 		{ModelUnavailable, `"subtype":"success","is_error":true,"api_error_type":"not_found_error","api_error_status":404,"result":"unknown model"`},
 		{MaxTurns, `"subtype":"error_max_turns","is_error":true,"errors":["turn limit"]`},
 		{RateLimit, `"subtype":"success","is_error":true,"api_error_status":429,"api_error_type":"rate_limit_error","result":"limit"`},
+		{Authentication, `"subtype":"success","is_error":true,"api_error_status":null,"api_error":"no_credential","result":"no login"`},
 		{Authentication, `"subtype":"success","is_error":true,"api_error_status":401,"result":"unauthorized"`},
 		{Refused, `"subtype":"success","is_error":false,"stop_reason":"refusal","result":"refused"`},
 		{MissingOutput, `"subtype":"success","result":"plain text"`},

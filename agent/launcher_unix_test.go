@@ -59,7 +59,7 @@ func TestSandboxLauncher(t *testing.T) {
 			out, err := (Claude{Worker: w}).Run(ctx, testJob(t, "", nil), step, "hello")
 			status := "cancelled"
 			switch mode {
-			case "success":
+			case "success", "cancel during stop":
 				status = "completed"
 				if err != nil || out.Text != "done" {
 					t.Fatal("lost turn", err)

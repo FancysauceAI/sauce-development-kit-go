@@ -108,12 +108,18 @@ func scanSession(job fs.Job, home, session string, files map[string]os.FileInfo)
 		match = entry.Name()
 		if files != nil {
 			err = iofs.WalkDir(folder.FS(), filepath.ToSlash(path), func(name string, d iofs.DirEntry, err error) error {
+				if errors.Is(err, iofs.ErrNotExist) && name != filepath.ToSlash(path) {
+					return nil
+				}
 				if err != nil {
 					return err
 				}
 				if d.Type().IsRegular() {
 					// On Go 1.24, DirEntry.Info can resolve relative to the process cwd.
 					info, err := folder.Lstat(filepath.FromSlash(name))
+					if errors.Is(err, iofs.ErrNotExist) {
+						return nil
+					} // An atomic rename can remove a temporary file after ReadDir.
 					if err != nil {
 						return err
 					}

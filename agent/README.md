@@ -7,7 +7,7 @@ build, buildErr := (agent.Claude{}).Run(ctx, job, fancysauce.Step{Name: "build"}
 review, reviewErr := (agent.Codex{}).Run(ctx, job, fancysauce.Step{Name: "review"}, prompt)
 ```
 
-Import `github.com/FancysauceAI/sauce-development-kit-go/agent`. Each call starts in the current folder with the user's home, CLI login, settings, plugins, skills, MCP servers, model and tools. Use a trusted workspace. Each CLI protocol frame is limited to 64 MiB. On Unix the SDK closes stdin and gives a successful CLI up to 300 ms to finish hooks. On every exit it signals the process group and kills remaining members after 150 ms. Detached processes can escape the group. On Windows only the direct CLI process is stopped. Tools and hooks that already have permission can run. Claude disables interactive permission prompts. The SDK declines Codex approval requests and returns empty answers to input requests so the turn can continue.
+Import `github.com/FancysauceAI/sauce-development-kit-go/agent`. Each call starts in the current folder with the user's home, CLI login, settings, plugins, skills, MCP servers, model and tools. Use a trusted workspace. Each CLI protocol frame is limited to 64 MiB. On Unix the SDK closes stdin and gives a successful CLI up to five seconds to finish hooks. On every exit it signals the process group and kills remaining members after 150 ms. Detached processes can escape the group. On Windows only the direct CLI process is stopped. Tools and hooks that already have permission can run. Claude disables interactive permission prompts. The SDK declines Codex approval requests and returns empty answers to input requests so the turn can continue.
 
 **The process environment is filtered.** The SDK passes `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL` and `TMPDIR` when available. This preserves program lookup and the macOS keychain user. Linux also gets `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for login services. Windows gets `USERPROFILE`, `SYSTEMROOT`, `PATHEXT`, `TEMP` and `TMP`. Each CLI gets its own config directory and the SDK's runtime and factory variables. Provider keys, proxy settings and variables needed by custom tools must be supplied explicitly. Keep the SDK key in the coordinator.
 
@@ -99,7 +99,13 @@ The launcher receives `(context.Context, agent.Command)` and returns
 Keep the environment private. Honor cancellation during startup, and clean up
 partial starts on error. Return independently closable stdin and stdout pipes.
 `Wait` must reap the leader without closing the reader. `Stop` must terminate
-the sandbox even after the leader exits. Both can run concurrently. The SDK
+the sandbox even after the leader exits. Both can run concurrently. Closing
+a pipe must unblock I/O. After `Wait` returns or a write fails, the SDK reads
+stdout for up to two seconds to receive the final frame. A launcher relaying
+output must finish within that time. Cancellation during cleanup preserves
+the completed turn. The SDK allows one second for `Stop` and any remaining
+wait. A cleanup failure is returned alongside the turn error, if any, and
+the worker may still be running. The SDK
 also uses the launcher for Claude plugin discovery. Make staged files and
 collector data accessible at the same paths.
 

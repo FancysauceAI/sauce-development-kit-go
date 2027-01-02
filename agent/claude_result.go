@@ -10,6 +10,7 @@ type claudeResult struct {
 	Structured json.RawMessage `json:"structured_output"`
 	Errors     []string
 	Status     int    `json:"api_error_status"`
+	APIError   string `json:"api_error"`
 	ErrorType  string `json:"api_error_type"`
 	Startup    string `json:"startup_failure_reason"`
 	Stop       string `json:"stop_reason"`
@@ -54,7 +55,7 @@ func (r claudeResult) failure(f claudeFrame, retryAt time.Time) error {
 		e.Kind = MissingOutput
 	case r.Status == 429 || r.ErrorType == "rate_limit_error":
 		e.Kind, e.RetryAt = RateLimit, retryAt
-	case r.Status == 401 || r.ErrorType == "authentication_error":
+	case r.APIError == "no_credential" || r.Status == 401 || r.ErrorType == "authentication_error":
 		e.Kind = Authentication
 	case r.Status == 404 || r.ErrorType == "not_found_error":
 		e.Kind = ModelUnavailable

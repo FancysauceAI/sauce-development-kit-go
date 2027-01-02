@@ -215,6 +215,7 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 	var rejected bool
 	var retryAt time.Time
 	var model string
+	seen := make(map[string]bool)
 	for {
 		var f claudeFrame
 		raw, err := s.read(&f)
@@ -299,7 +300,8 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 				}
 			}
 		case "assistant":
-			if collecting(c.job) && out.SessionID != "" && f.SessionID == out.SessionID && string(f.Parent) == "null" && f.RequestID != "" {
+			if collecting(c.job) && out.SessionID != "" && f.SessionID == out.SessionID && string(f.Parent) == "null" && f.RequestID != "" && !seen[f.RequestID] {
+				seen[f.RequestID] = true
 				request := fs.Request{RequestID: f.RequestID}
 				ids.Requests = append(ids.Requests, request)
 				if !ids.NoCollector && ids.SessionID != "" {
