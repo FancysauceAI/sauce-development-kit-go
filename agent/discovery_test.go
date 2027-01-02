@@ -70,7 +70,7 @@ func TestClaudeInlineAndFirstInstall(t *testing.T) {
 	out, err := a.Run(t.Context(), testJob(t, "", nil), step, "hello")
 	verifyClaim(t, out, err, "new-install")
 	inv, frames := recorded(t, ".")
-	if strings.Count(frames, `"type":"local"`) != 1 || !strings.Contains(strings.Join(inv.Args, "|"), `--max-turns|1|--setting-sources||--tools||--strict-mcp-config|--mcp-config|{"mcpServers":{}}|--no-session-persistence`) {
+	if strings.Count(frames, `"type":"local"`) != 1 || !strings.Contains(strings.Join(inv.Args, "|"), `--max-turns|1|--setting-sources||--tools||--strict-mcp-config|--no-session-persistence`) {
 		t.Fatal("expected one isolated collector", inv.Args, frames)
 	}
 }

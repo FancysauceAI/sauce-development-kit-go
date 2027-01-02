@@ -298,9 +298,9 @@ func TestClaudeOverrides(t *testing.T) {
 	job := testJob(t, "", nil)
 	home, config, extra := physicalDir(t), t.TempDir(), t.TempDir()
 	w := Worker{Home: home, Model: "test", APIKey: "explicit-key", BaseURL: "http://127.0.0.1:1", Ephemeral: true,
-		Env: []string{"EXPLICIT", "OPENAI_API_KEY"}, MCPServers: map[string]map[string]any{"search": {"command": "search"}}}
+		Env: []string{"EXPLICIT", "OPENAI_API_KEY"}, MCPServers: map[string]map[string]any{"search": {"command": "search", "env": map[string]string{"TOKEN": "synthetic-token"}}}}
 	a := Claude{Worker: w, ConfigDir: config, PluginDirs: []string{extra}, SettingSources: []string{"project", "local"}, Tools: []string{"Read", "Glob"}, MaxTurns: 3}
-	put(t, "dialogue", claudePlain)
+	put(t, "dialogue", strings.Replace(claudePlain, `"response":{}`, `"response":{"mcp_servers_applied":true}`, 1))
 	if _, err := a.Run(t.Context(), job, step, "hello"); err != nil {
 		t.Fatal(err)
 	}
@@ -310,8 +310,18 @@ func TestClaudeOverrides(t *testing.T) {
 	env["ANTHROPIC_API_KEY"], env["ANTHROPIC_BASE_URL"] = "explicit-key", w.BaseURL
 	env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], env["DISABLE_AUTOUPDATER"] = "1", "1"
 	args := append(slices.Clone(claudeArgs), "--model", "test", "--max-turns", "3", "--setting-sources", "project,local", "--tools", "Read,Glob",
-		"--strict-mcp-config", "--mcp-config", `{"mcpServers":{"search":{"command":"search"}}}`, "--no-session-persistence", "--plugin-dir", extra)
-	checkInvocation(t, env, args)
+		"--strict-mcp-config", "--no-session-persistence", "--plugin-dir", extra)
+	frames := checkInvocation(t, env, args)
+	if !strings.Contains(frames, `"mcpServers":{"search":{"command":"search","env":{"TOKEN":"synthetic-token"}}}`) {
+		t.Fatal("missing MCP initialization")
+	}
+	put(t, "dialogue", claudePlain)
+	if _, err := a.Run(t.Context(), job, step, "withhold"); err == nil {
+		t.Fatal("missing MCP acknowledgement")
+	}
+	if _, frames := recorded(t, "."); strings.Contains(frames, "withhold") {
+		t.Fatal("prompt sent before MCP acknowledgement")
+	}
 	// Pinning only a home preserves the process's explicit CLI config.
 	put(t, "dialogue", claudePlain)
 	if _, err := (Claude{Worker: Worker{Home: home}}).Run(t.Context(), job, step, "hello"); err != nil {

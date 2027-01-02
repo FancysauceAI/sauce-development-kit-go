@@ -54,11 +54,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		args = append(args, "--tools", strings.Join(a.Tools, ","))
 	}
 	if w.MCPServers != nil {
-		data, err := json.Marshal(map[string]any{"mcpServers": w.MCPServers})
-		if err != nil {
-			return out, err
-		}
-		args = append(args, "--strict-mcp-config", "--mcp-config", string(data))
+		args = append(args, "--strict-mcp-config")
 	}
 	if w.Ephemeral {
 		args = append(args, "--no-session-persistence")
@@ -94,7 +90,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		if w.BaseURL != "" {
 			env = append(env, "ANTHROPIC_BASE_URL="+w.BaseURL)
 		}
-		state := claudeSession{job: job, config: config, strict: w.RequireCollector && job.FactoryAttributionEnabled()}
+		state := claudeSession{servers: w.MCPServers, job: job, config: config, strict: w.RequireCollector && job.FactoryAttributionEnabled()}
 		if job.FactoryAttributionEnabled() && pinned != "" {
 			loaded, listErr := a.installed(ctx, env)
 			if listErr != nil && state.strict {
@@ -119,10 +115,11 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 }
 
 type claudeSession struct {
-	job    fs.Job
-	config string
-	strict bool
-	plugin staged
+	servers map[string]map[string]any
+	job     fs.Job
+	config  string
+	strict  bool
+	plugin  staged
 }
 
 type claudeFrame struct {
@@ -137,14 +134,18 @@ type claudeFrame struct {
 		RequestID string `json:"request_id"`
 		Subtype   string
 		Response  struct {
-			Applied bool `json:"plugins_applied"`
-			Plugins []claudePlugin
+			Applied        bool `json:"plugins_applied"`
+			ServersApplied bool `json:"mcp_servers_applied"`
+			Plugins        []claudePlugin
 		}
 	}
 }
 
 func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result) error {
 	init := map[string]any{"subtype": "initialize"}
+	if c.servers != nil {
+		init["mcpServers"] = c.servers
+	}
 	if c.plugin.Path != "" {
 		init["plugins"] = []any{map[string]any{"type": "local", "path": c.plugin.Path}}
 	}
@@ -168,6 +169,9 @@ func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result
 			r := f.Response
 			if waiting == "" || r.RequestID != waiting || r.Subtype != "success" {
 				return errors.New("agent: invalid Claude initialization")
+			}
+			if waiting == "startup" && len(c.servers) > 0 && !r.Response.ServersApplied {
+				return errors.New("agent: Claude did not apply MCP servers")
 			}
 			if waiting == "startup" && c.plugin.Path != "" && !r.Response.Applied {
 				rejected = true

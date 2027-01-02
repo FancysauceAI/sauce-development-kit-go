@@ -40,7 +40,7 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Codex.ManagedHook` | Pin an absolute, operator-provisioned wrapper path. The SDK discovers managed `fancysauce.sh` and known channel variants automatically. |
 | `Codex.DisableRawEvents` | Keep session attribution and skip raw provider response IDs. |
 
-Codex runs one app-server turn. Use `Config` for features such as the shell, web search, apps or individual plugins. These keys belong to [Codex](https://developers.openai.com/codex/config-reference/) and can change with its version. Keep secrets out of command-line options, including Claude's MCP config.
+Codex runs one app-server turn. Use `Config` for features such as the shell, web search, apps or individual plugins. These keys belong to [Codex](https://developers.openai.com/codex/config-reference/) and can change with its version. Claude receives MCP servers over stdin during initialization. Nonempty overrides require Claude Code 2.1.326 or later. Keep secrets out of command-line options.
 
 ## Isolated workers
 
