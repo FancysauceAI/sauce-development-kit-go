@@ -92,6 +92,7 @@ func TestClaudeTurnErrors(t *testing.T) {
 		{Authentication, `"subtype":"success","is_error":true,"api_error_status":401,"result":"unauthorized"`},
 		{Refused, `"subtype":"success","is_error":false,"stop_reason":"refusal","result":"refused"`},
 		{MissingOutput, `"subtype":"error_max_structured_output_retries","errors":["missing answer"]`},
+		{MissingOutput, `"subtype":"success","is_error":false,"result":"not JSON"`},
 		{Other, `"subtype":"error_during_execution","is_error":true,"errors":["failed"]`},
 		{SessionNotFound, `"subtype":"error_during_execution","is_error":true,"startup_failure_reason":"resume_target_not_found","errors":["No conversation found with session ID: session"]`},
 	} {

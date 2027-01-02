@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -83,7 +84,11 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		args = append(args, "--no-session-persistence")
 	}
 	for _, dir := range a.PluginDirs {
-		args = append(args, "--plugin-dir", dir)
+		path, err := filepath.Abs(dir)
+		if err != nil {
+			return out, err
+		}
+		args = append(args, "--plugin-dir", path)
 	}
 	var cleanup error
 	ctx, launch := worker.Prepare(ctx)
@@ -215,6 +220,9 @@ func (w Worker) claudeTurn(s stream, prompt string, out *Result) error {
 				out.Output = final.Structured
 				if out.Output == nil && json.Valid([]byte(out.Text)) {
 					out.Output = json.RawMessage(out.Text)
+				}
+				if out.Output == nil && w.OutputSchema != nil {
+					return &TurnError{Kind: MissingOutput, Message: "Claude returned no structured output"}
 				}
 			}
 			return failure

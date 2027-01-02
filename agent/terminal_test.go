@@ -283,7 +283,15 @@ func TestClaudeOverrides(t *testing.T) {
 	home, config, extra := physicalDir(t), t.TempDir(), t.TempDir()
 	w := Worker{Home: home, Model: "test", APIKey: "explicit-key", BaseURL: "http://127.0.0.1:1", Ephemeral: true,
 		Env: []string{"EXPLICIT", "OPENAI_API_KEY"}, MCPServers: map[string]map[string]any{"search": {"command": "search", "env": map[string]string{"MODE": "test"}}}}
-	a := Claude{Worker: w, ConfigDir: config, PluginDirs: []string{extra, home}, SettingSources: []string{"project", "local"}, Tools: []string{"Read", "Glob"}, MaxTurns: 3}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(wd, extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := Claude{Worker: w, ConfigDir: config, PluginDirs: []string{relative, home}, SettingSources: []string{"project", "local"}, Tools: []string{"Read", "Glob"}, MaxTurns: 3}
 	put(t, "dialogue", strings.Replace(claudePlain, `"response":{}`, `"response":{"mcp_servers_applied":true}`, 1))
 	if _, err := a.Run(t.Context(), job, step, "hello"); err != nil {
 		t.Fatal(err)

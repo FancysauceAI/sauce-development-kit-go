@@ -36,13 +36,16 @@ func TestObserveRestart(t *testing.T) {
 		return b.Events[0]
 	}
 	start := record(in)
+	in.SessionID = "session"
+	session := record(in)
+	in.SessionID = ""
 	in.EndedAt, in.Status = time.Unix(105, 0), "succeeded"
 	end := record(in)
 	in.EndedAt = in.EndedAt.In(time.FixedZone("local", 3600))
 	replay := record(in)
 	mu.Lock()
 	defer mu.Unlock()
-	if !reflect.DeepEqual(events, []fs.Event{start, end, end}) || !reflect.DeepEqual(end, replay) || start.EventKey == end.EventKey || end.Observation.StepID != "review/2" || end.Observation.Attempt != 1 || end.Observation.ParentStepID != "build/1" || end.Observation.Role != "human" {
+	if !reflect.DeepEqual(events, []fs.Event{start, session, end, end}) || !reflect.DeepEqual(end, replay) || start.EventKey == end.EventKey || session.EventKey == start.EventKey || session.EventKey == end.EventKey || end.Observation.StepID != "review/2" || end.Observation.Attempt != 1 || end.Observation.ParentStepID != "build/1" || end.Observation.Role != "human" {
 		t.Fatal("non-deterministic observations", events)
 	}
 }

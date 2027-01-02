@@ -15,7 +15,8 @@ var ErrObservationConflict = errors.New("fancysauce: conflicting step outcomes")
 
 // Observe queues an externally timed event. An end during worker launch
 // includes the pending start in the same batch. Supply Role, Status, StartedAt
-// and (except for running) EndedAt. SessionID is optional.
+// and (except for running) EndedAt. SessionID is optional. Repeat a running
+// observation with SessionID to report a session found after the start.
 // Replay an unchanged event safely, including after restarting the scheduler.
 func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, error) {
 	if err := ctx.Err(); err != nil {
@@ -38,6 +39,10 @@ func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, err
 	switch in.Status {
 	case "running":
 		phase = "start"
+		if in.SessionID != "" {
+			// A session can become known after the start was delivered.
+			phase = "session"
+		}
 		if !in.EndedAt.IsZero() {
 			return Batch{}, errors.New("fancysauce: running step has an end time")
 		}
@@ -158,14 +163,6 @@ func (q *factoryQueue) rememberEnd(e *Event) (*stepProgress, chan struct{}, erro
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	p := q.attempts[id]
-	if e.Observation.SessionID == "" {
-		// Keep the session on a watchdog end and on retries of that end.
-		if entry := q.ends[id]; entry != nil && entry.Value.(*factoryEnd).finish != nil {
-			e.Observation.SessionID = entry.Value.(*factoryEnd).finish.SessionID
-		} else if p != nil {
-			e.Observation.SessionID = p.start.Observation.SessionID
-		}
-	}
 	data, err := json.Marshal(e.Observation)
 	if err != nil {
 		return nil, nil, err

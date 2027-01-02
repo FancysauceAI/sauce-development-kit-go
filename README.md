@@ -171,7 +171,9 @@ _, err := job.Observe(ctx, step, obs)
 Supply the original start time and the same job, step, visit and attempt after
 a restart. You can send the end alone, including `Role: "agent"` for a crashed
 worker. Terminal statuses are `completed`, `succeeded`, `failed`, `cancelled`
-and `skipped`. The job and step supply identities and handoff links. Include `SessionID` if known. Replaying
+and `skipped`. The job and step supply identities and handoff links. Include `SessionID` if known. To add it
+after the start, send the `running` observation again with `SessionID` set.
+Replaying
 the same input produces identical records. Each client remembers the latest
 4,096 finished attempts across agent runs and observations. `Observe`
 returns `ErrObservationConflict` for a different end. When a watchdog ends an

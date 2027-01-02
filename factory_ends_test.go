@@ -154,8 +154,8 @@ func TestObservedEndDuringAgentRun(t *testing.T) {
 		in := fs.Observation{Role: "agent", Status: "failed", StartedAt: time.Unix(1, 0), EndedAt: time.Unix(2, 0)}
 		for range 2 {
 			end, err := job.Observe(ctx, step, in)
-			if err != nil || len(end.Events) != 1 || end.Events[0].Observation.SessionID != "thread" {
-				t.Fatal("watchdog lost session", err, end)
+			if err != nil || len(end.Events) != 1 || end.Events[0].Observation.SessionID != "" {
+				t.Fatal("watchdog end differs from a replay after a restart", err, end)
 			}
 		}
 		return fs.Result{}, nil

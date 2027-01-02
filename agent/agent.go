@@ -60,6 +60,9 @@ func (w Worker) validate() (Worker, error) {
 	if w.Resume != "" && (w.Ephemeral || !sessionName.MatchString(w.Resume) || !filepath.IsLocal(w.Resume)) {
 		return w, errors.New("agent: resume requires a persistent session ID")
 	}
+	if w.OutputSchema != nil && !json.Valid(w.OutputSchema) {
+		return w, errors.New("agent: output schema is not valid JSON")
+	}
 	if w.Home == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {

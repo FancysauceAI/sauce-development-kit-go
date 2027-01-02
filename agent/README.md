@@ -83,7 +83,7 @@ if err != nil {
 return json.Unmarshal(out.Output, &answer)
 ```
 
-Omit `Resume` to start a session. `Text` holds the final answer and `Native` holds the final provider frame. `Output` contains Claude’s structured output or a valid JSON answer. The caller checks the schema. A non-JSON Codex answer leaves `Output` empty without an error. Claude’s structured output retry failure returns `agent.MissingOutput`.
+Omit `Resume` to start a session. `Text` holds the final answer and `Native` holds the final provider frame. `Output` contains Claude’s structured output or a valid JSON answer. The caller checks the schema. A non-JSON Codex answer leaves `Output` empty without an error. With an `OutputSchema`, Claude returns `agent.MissingOutput` when it has no JSON answer.
 
 Use `errors.As` for turn failures and `errors.Is` for cancellation and deadlines.
 `TurnError.Message` and `Result.Native` can contain private provider output.
