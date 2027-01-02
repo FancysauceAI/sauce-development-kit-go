@@ -36,6 +36,13 @@ func TestClaudeUnverifiedSession(t *testing.T) {
 			if err != nil || out.Text != "done" || len(out.Batch.Evidence) != 0 || len(out.Batch.Events) != 2 || len(out.Batch.Events[1].Observation.Links) > 0 {
 				t.Fatal(err, out)
 			}
+			preflight := `read
+{"type":"control_response","response":{"request_id":"collector","subtype":"success","response":{"plugins":` + installedClaude + `}}}
+`
+			put(t, "dialogue", claudeStart+preflight+init+claudeDone)
+			if _, err := (Claude{Worker: Worker{RequireCollector: true}}).Run(t.Context(), testJob(t, "override", nil), step, "hello"); err == nil {
+				t.Fatal("strict accepted missing proof")
+			}
 		})
 	}
 }
@@ -81,6 +88,14 @@ func TestSessionDirectoryBoundary(t *testing.T) {
 	markSession(t, home, "fancysauce-savings-test", "other")
 	if sessionInstall(job, home, "./other") != "" || sessionInstall(job, home, "session") != "" {
 		t.Fatal("accepted unrelated or redirected session")
+	}
+	sibling := filepath.Join(home, "plugins/data/fancysauce-savings-inline")
+	if err := os.Mkdir(sibling, 0700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(sibling, "install.json"), `{"install_id":"wrong"}`)
+	if err := os.Symlink("../unrelated/state", filepath.Join(sibling, "state")); err == nil && sessionInstall(job, home, "session") != "" {
+		t.Fatal("followed a sibling plugin's state")
 	}
 	dir := filepath.Join(home, "plugins/data/fancysauce-savings-test/state/sessions")
 	if err := os.Symlink(t.TempDir(), filepath.Join(dir, "session")); err == nil && sessionInstall(job, home, "session") != "" {

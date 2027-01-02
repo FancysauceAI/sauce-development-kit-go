@@ -39,7 +39,12 @@ func sessionInstall(job fs.Job, home, session string) string {
 		if !entry.IsDir() || !collectorData.MatchString(entry.Name()) {
 			continue
 		}
-		info, err := data.Lstat(filepath.Join(entry.Name(), "state", "sessions", session))
+		folder, err := data.OpenRoot(entry.Name())
+		if err != nil {
+			return ""
+		}
+		info, err := folder.Lstat(filepath.Join("state", "sessions", session))
+		folder.Close()
 		if os.IsNotExist(err) {
 			continue
 		}
