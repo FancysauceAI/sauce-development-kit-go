@@ -120,7 +120,22 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		params["sandbox"] = s.sandbox
 	}
 	if w.MCPServers != nil {
-		params["config"] = map[string]any{"mcp_servers": w.MCPServers}
+		// Codex merges tables by name. Explicitly disable inherited entries
+		// that are absent from the caller's set, including for an empty set.
+		cfg, err := s.request("config/read", map[string]any{"cwd": w.Dir, "includeLayers": false})
+		if err != nil {
+			return err
+		}
+		if cfg.Config == nil {
+			return errors.New("agent: missing Codex configuration")
+		}
+		servers := maps.Clone(w.MCPServers)
+		for name := range cfg.Config.Servers {
+			if _, ok := servers[name]; !ok {
+				servers[name] = map[string]any{"enabled": false}
+			}
+		}
+		params["config"] = map[string]any{"mcp_servers": servers}
 	}
 	start, err := s.request("thread/start", params)
 	if err != nil {

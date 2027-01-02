@@ -343,7 +343,7 @@ func TestCodexOverrides(t *testing.T) {
 	w := Worker{Home: home, Model: "test", APIKey: "explicit-key", Ephemeral: true, Env: []string{"EXPLICIT"},
 		MCPServers: map[string]map[string]any{"search": {"enabled_tools": []string{"lookup"}}}}
 	a := Codex{Worker: w, CodexHome: config, Sandbox: "read-only", Config: map[string]string{"web_search": `"disabled"`, "features.shell_tool": "false", "analytics.enabled": "true", "sandbox_mode": `"workspace-write"`, "model": `"unused"`, "mcp_servers.search.enabled": "false"}}
-	put(t, "dialogue", strings.Replace(codexPlain, `"openai"`, `"factory"`, 1))
+	put(t, "dialogue", strings.Replace(codexMCP, `"openai"`, `"factory"`, 1))
 	if _, err := a.Run(t.Context(), job, step, "hello"); err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +354,7 @@ func TestCodexOverrides(t *testing.T) {
 	args = append(args, "-c", `model_provider="factory"`, "-c", `model_providers.factory={name="Factory",base_url="https://api.openai.com/v1",env_key="FACTORY_MODEL_KEY",wire_api="responses"}`)
 	frames := checkInvocation(t, env, args)
 	dir, _ := os.Getwd()
-	want := fmt.Sprintf(`"params":{"config":{"mcp_servers":{"search":{"enabled_tools":["lookup"]}}},"cwd":%q,"ephemeral":true,"experimentalRawEvents":false,"model":"test","modelProvider":"factory","sandbox":"read-only"}`, dir)
+	want := fmt.Sprintf(`"params":{"config":{"mcp_servers":{"other":{"enabled":false},"search":{"enabled_tools":["lookup"]}}},"cwd":%q,"ephemeral":true,"experimentalRawEvents":false,"model":"test","modelProvider":"factory","sandbox":"read-only"}`, dir)
 	if !strings.Contains(frames, want) {
 		t.Fatal(frames)
 	}
@@ -420,5 +420,34 @@ func TestClaudeProviderSettings(t *testing.T) {
 		if inv.Env["ANTHROPIC_API_KEY"] != key || inv.Env["ANTHROPIC_BASE_URL"] != url {
 			t.Fatal("provider settings overrode host routing")
 		}
+	}
+}
+
+const codexMCP = codexStart + `{"id":2,"result":{"data":[{"hooks":[]}]}}
+read
+{"id":3,"result":{"config":{"mcp_servers":{"search":{"command":"lookup"},"other":{"command":"example"}}}}}
+read
+{"id":4,"result":{"thread":{"id":"thread"},"modelProvider":"openai"}}
+read
+{"id":5,"result":{"data":[{"hooks":[]}]}}
+read
+{"id":6,"result":{"turn":{"id":"turn"}}}
+` + codexDone
+
+func TestCodexEmptyMCPServers(t *testing.T) {
+	terminal(t)
+	job := testJob(t, "", nil)
+	a := Codex{Worker: Worker{MCPServers: map[string]map[string]any{}}}
+	put(t, "dialogue", codexMCP)
+	if _, err := a.Run(t.Context(), job, step, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	_, frames := recorded(t, ".")
+	if !strings.Contains(frames, `"method":"config/read"`) || !strings.Contains(frames, `"mcp_servers":{"other":{"enabled":false},"search":{"enabled":false}}`) || len(a.MCPServers) != 0 {
+		t.Fatal("failed to replace inherited servers", frames)
+	}
+	put(t, "dialogue", strings.Replace(codexMCP, `"config":`, `"missing":`, 1))
+	if _, err := a.Run(t.Context(), job, step, "withhold"); err == nil {
+		t.Fatal("accepted missing config")
 	}
 }

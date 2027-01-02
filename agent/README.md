@@ -24,7 +24,7 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Worker.APIKey` | Supply a provider key. Codex uses a Responses provider with the key in the child environment. |
 | `Worker.BaseURL` | Set the provider URL. HTTPS is required outside loopback. A URL alone keeps the CLI login. |
 | `Worker.Env` | Inherit the named variables, for example `[]string{"HTTPS_PROXY"}`. Explicit SDK settings take precedence. |
-| `Worker.MCPServers` | Map server names to CLI-native configs. Nil uses CLI settings. Claude uses strict MCP config. Codex receives `mcp_servers` on thread start and supports per-server `enabled_tools` and `disabled_tools`. |
+| `Worker.MCPServers` | Map server names to CLI-native configs. Nil uses CLI settings. An empty map disables configured servers. Claude uses strict MCP config. Codex disables unlisted servers from `config/read` and merges per-server settings, including `enabled_tools` and `disabled_tools`. Plugins and apps can provide additional tools. |
 | `Worker.Timeout` | Zero leaves the deadline to the caller’s context. A positive duration sets an additional limit. |
 | `Worker.Ephemeral` | Disable local session persistence. This can prevent usage collection. |
 | `Worker.RequireCollector` | Require the available preflight checks and proof for the actual session. |

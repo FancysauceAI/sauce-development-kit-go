@@ -38,6 +38,9 @@ type hook struct {
 }
 
 type codexReply struct {
+	Config *struct {
+		Servers map[string]json.RawMessage `json:"mcp_servers"`
+	}
 	ModelProvider string
 	Thread        struct{ ID string }
 	Turn          struct{ ID string }
