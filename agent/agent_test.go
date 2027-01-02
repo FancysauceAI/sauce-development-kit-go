@@ -73,7 +73,7 @@ func TestClaudeCollectorOnly(t *testing.T) {
 
 func TestClaudeRequiresPluginBeforePrompt(t *testing.T) {
 	s, writes := script(`{"type":"control_response","response":{"request_id":"startup","subtype":"success","response":{"plugins_applied":false}}}`)
-	if err := (claudeSession{strict: true, plugin: staged{"example", "fixture"}}).turn(s, "private", &Result{}, &fs.Result{}); err == nil || strings.Contains(writes.String(), "private") {
+	if err := (claudeSession{strict: true, plugin: staged{"example", "fixture"}}).turn(s, "private", &Result{}, &fs.Result{}); err == nil || strings.Contains(writes.String(), `"private"`) {
 		t.Fatal("negative acknowledgement must withhold the prompt")
 	}
 }
@@ -146,7 +146,7 @@ func TestCodexTurn(t *testing.T) {
 			var out Result
 			var ids fs.Result
 			err := (&server{stream: s}).turn(Worker{Model: "test", Dir: root, RequireCollector: true}, codexCollector{plugin: plugin, job: testJob(t, "install", nil)}, "private", tc.name != "raw events disabled", &out, &ids)
-			if (err != nil) != tc.reject || strings.Contains(writes.String(), "private") == tc.withhold {
+			if (err != nil) != tc.reject || strings.Contains(writes.String(), `"private"`) == tc.withhold {
 				t.Fatalf("error or prompt mismatch: %v", err)
 			}
 			if tc.reject && len(ids.Requests) > 0 {

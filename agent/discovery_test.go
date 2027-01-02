@@ -142,7 +142,7 @@ func TestCodexUntrustedAndMissing(t *testing.T) {
 		for _, strict := range []bool{false, true} {
 			out, err := (Codex{Worker: Worker{RequireCollector: strict}}).Run(t.Context(), job, step, "private")
 			_, frames := recorded(t, ".")
-			if (err != nil) != strict || strings.Contains(frames, "private") == strict || len(out.Batch.Evidence) > 0 || len(out.Batch.Events[0].Observation.Links) != 0 || strings.Contains(frames, `"experimentalRawEvents":true`) {
+			if (err != nil) != strict || strings.Contains(frames, `"text":"private"`) == strict || len(out.Batch.Evidence) > 0 || len(out.Batch.Events[0].Observation.Links) != 0 || strings.Contains(frames, `"experimentalRawEvents":true`) {
 				t.Fatal(err, frames, out)
 			}
 			if !strict && out.Text != "done" {

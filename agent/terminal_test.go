@@ -184,10 +184,19 @@ var claudeArgs = []string{"--print", "--verbose", "--input-format", "stream-json
 var codexArgs = []string{"app-server", "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false"}
 var step = fs.Step{Name: "build", LaunchID: "launch"}
 
+func physicalDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func terminal(t *testing.T) map[string]string {
 	t.Helper()
-	path, home := fakeBin(t), t.TempDir()
-	t.Chdir(t.TempDir())
+	path, home := fakeBin(t), physicalDir(t)
+	t.Chdir(physicalDir(t))
 	t.Setenv("HOME", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, "custom-claude"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, "custom-codex"))
@@ -267,7 +276,7 @@ func TestTerminalDefaults(t *testing.T) {
 func TestClaudeOverrides(t *testing.T) {
 	env := terminal(t)
 	job := testJob(t, "", nil)
-	home, config, extra := t.TempDir(), t.TempDir(), t.TempDir()
+	home, config, extra := physicalDir(t), t.TempDir(), t.TempDir()
 	w := Worker{Home: home, Model: "test", APIKey: "explicit-key", BaseURL: "http://127.0.0.1:1", Ephemeral: true,
 		Env: []string{"EXPLICIT", "OPENAI_API_KEY"}, MCPServers: map[string]map[string]any{"search": {"command": "search"}}}
 	a := Claude{Worker: w, ConfigDir: config, PluginDirs: []string{extra}, SettingSources: []string{"project", "local"}, Tools: []string{"Read", "Glob"}, MaxTurns: 3}
@@ -298,7 +307,7 @@ func TestClaudeOverrides(t *testing.T) {
 func TestCodexOverrides(t *testing.T) {
 	env := terminal(t)
 	job := testJob(t, "", nil)
-	home, config := t.TempDir(), t.TempDir()
+	home, config := physicalDir(t), t.TempDir()
 	w := Worker{Home: home, Model: "test", APIKey: "explicit-key", Ephemeral: true, Env: []string{"EXPLICIT"},
 		MCPServers: map[string]map[string]any{"search": {"enabled_tools": []string{"lookup"}}}}
 	a := Codex{Worker: w, CodexHome: config, Sandbox: "read-only", Config: map[string]string{"web_search": `"disabled"`, "features.shell_tool": "false", "analytics.enabled": "true", "sandbox_mode": `"workspace-write"`, "model": `"unused"`, "mcp_servers.search.enabled": "false"}}

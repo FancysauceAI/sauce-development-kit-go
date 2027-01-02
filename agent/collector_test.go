@@ -156,7 +156,7 @@ func TestCodexManaged(t *testing.T) {
 				t.Fatal("missing persistent thread request")
 			}
 			if tc.old != "" {
-				if err == nil || len(ids.Requests) > 0 || strings.Contains(writes.String(), "private") != tc.after {
+				if err == nil || len(ids.Requests) > 0 || strings.Contains(writes.String(), `"private"`) != tc.after {
 					t.Fatal("expected refusal", err)
 				}
 			} else if err != nil || len(ids.Requests) != 1 || ids.Requests[0].EventUUID != "4ceb4b67-6715-5b3e-f497-cb440068e1b8" {
