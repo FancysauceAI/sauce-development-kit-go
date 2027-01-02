@@ -239,3 +239,22 @@ func TestBrokenCollector(t *testing.T) {
 		t.Fatal("hook lookup failure", out, err)
 	}
 }
+
+func TestDefaultTimeout(t *testing.T) {
+	w, err := (Worker{}).validate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := w.runContext(context.Background())
+	defer cancel()
+	if _, ok := ctx.Deadline(); ok {
+		t.Fatal("unexpected default deadline")
+	}
+	parent, stop := context.WithTimeout(t.Context(), time.Hour)
+	defer stop()
+	ctx, cancel = w.runContext(parent)
+	defer cancel()
+	if got, _ := ctx.Deadline(); time.Until(got) < 59*time.Minute {
+		t.Fatal("worker shortened caller deadline")
+	}
+}

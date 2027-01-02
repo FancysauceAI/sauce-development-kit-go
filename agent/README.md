@@ -25,7 +25,7 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Worker.BaseURL` | Set the provider URL. HTTPS is required outside loopback. A URL alone keeps the CLI login. |
 | `Worker.Env` | Inherit the named variables, for example `[]string{"HTTPS_PROXY"}`. Explicit SDK settings take precedence. |
 | `Worker.MCPServers` | Map server names to CLI-native configs. Nil uses CLI settings. Claude uses strict MCP config. Codex receives `mcp_servers` on thread start and supports per-server `enabled_tools` and `disabled_tools`. |
-| `Worker.Timeout` | Bound the run, default 30 seconds. An earlier context deadline wins. |
+| `Worker.Timeout` | Zero leaves the deadline to the caller’s context. A positive duration sets an additional limit. |
 | `Worker.Ephemeral` | Disable local session persistence. This can prevent usage collection. |
 | `Worker.RequireCollector` | Require a verified collector and installation before sending the prompt. |
 | `Claude.ConfigDir` | Override `CLAUDE_CONFIG_DIR`, normally `~/.claude`. |

@@ -43,6 +43,8 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 		return result, errors.New("agent: expected a collector plugin ID or an absolute managed hook path")
 	}
 	result.Batch, err = job.Codex(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
+		ctx, cancel := w.runContext(ctx)
+		defer cancel()
 		ids := fs.Result{NoCollector: true}
 		if err := os.MkdirAll(home, 0700); err != nil {
 			return ids, err

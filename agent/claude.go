@@ -78,7 +78,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		args = append(args, "--plugin-dir", path)
 	}
 	out.Batch, err = job.Claude(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
-		ctx, cancel := context.WithTimeout(ctx, w.Timeout)
+		ctx, cancel := w.runContext(ctx)
 		defer cancel()
 		env = append(env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1")
 		if a.ConfigDir != "" || os.Getenv("CLAUDE_CONFIG_DIR") != "" {

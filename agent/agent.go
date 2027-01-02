@@ -26,7 +26,8 @@ type Worker struct {
 	Home, Dir, Model    string
 	APIKey              string `json:"-"`
 	BaseURL, Executable string
-	Timeout             time.Duration
+	// Timeout limits a run. Zero uses only the caller’s context.
+	Timeout time.Duration
 	// Env names additional environment variables to inherit.
 	Env []string
 	// MCPServers supplies CLI-native server configurations. Nil keeps the CLI defaults.
@@ -86,10 +87,14 @@ func (w Worker) validate() (Worker, error) {
 		}
 		*d = root
 	}
-	if w.Timeout <= 0 {
-		w.Timeout = 30 * time.Second
-	}
 	return w, nil
+}
+
+func (w Worker) runContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if w.Timeout > 0 {
+		return context.WithTimeout(ctx, w.Timeout)
+	}
+	return context.WithCancel(ctx)
 }
 
 func (w Worker) configDir(key, override, folder string) (string, error) {
@@ -174,8 +179,6 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	if w.Executable != "" {
 		binary = w.Executable
 	}
-	ctx, cancel := context.WithTimeout(ctx, w.Timeout)
-	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = w.Dir
 	cmd.Env = w.environment(env)
