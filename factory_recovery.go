@@ -130,7 +130,7 @@ func finalPath(open string) string {
 	return filepath.Join(filepath.Dir(open), "factory-"+strings.TrimPrefix(filepath.Base(open), "open-"))
 }
 
-func (q *factoryQueue) recoverOwner(dir string) {
+func (q *factoryQueue) recoverOwner(dir string, claim func(string)) {
 	lock, err := lockOwner(dir)
 	if lock == nil {
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -179,7 +179,7 @@ func (q *factoryQueue) recoverOwner(dir string) {
 		if entry.Type().IsRegular() && isBatch(name) {
 			open := filepath.Join(dir, "open-"+strings.TrimPrefix(name, "factory-"))
 			if _, err := os.Lstat(open); errors.Is(err, os.ErrNotExist) {
-				q.restoreBatch(filepath.Join(dir, name))
+				claim(filepath.Join(dir, name))
 			}
 		}
 	}

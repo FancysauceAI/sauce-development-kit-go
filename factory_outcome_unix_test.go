@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,4 +211,56 @@ func TestOutcomeWaitsForCompletion(t *testing.T) {
 		t.Fatal("expected progress write error", err)
 	}
 	r.check(t, "succeeded", 4)
+}
+
+func TestRecoveryOwnerOrder(t *testing.T) {
+	for _, tc := range []struct{ name, suffix, status string }{
+		{"open-first", "!", "succeeded"},
+		{"outcome-first", "z", "succeeded"},
+		{"stored-end", "!", "completed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r outcomeReceiver
+			var paused atomic.Bool
+			cfg := fs.Config{FactoryOutbox: t.TempDir(), Endpoint: factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
+				if paused.Load() {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				r.receive(w, b)
+			})}
+			child := startChild(t, cfg, "dead")
+			open := batchDir(t, cfg.FactoryOutbox)
+			obs := r.check(t, "running", 2)
+			paused.Store(true)
+			c, f := deliveryClient(t, cfg)
+			step := fs.Step{Name: "build", Handoff: &fs.Handoff{Host: "origin", IntegrationID: "upstream", ExecutionID: "task"}}
+			obs.Status, obs.EndedAt = tc.status, time.Now()
+			report := f.Job("dead").Outcome
+			if tc.status == "completed" {
+				report = f.Job("dead").Observe
+			}
+			if _, err := report(t.Context(), step, obs); err != nil {
+				t.Fatal(err)
+			}
+			if c.Shutdown(t.Context()) == nil {
+				t.Fatal("expected undelivered report")
+			}
+			child.kill(t)
+			// Sort the abandoned owner before or after the numeric suffix
+			// of the second owner. Both directories are now unlocked.
+			if err := os.Rename(open, open[:strings.LastIndex(open, "-")+1]+tc.suffix); err != nil {
+				t.Fatal(err)
+			}
+			paused.Store(false)
+			next, _ := deliveryClient(t, cfg)
+			if err := next.Shutdown(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			r.check(t, tc.status, 3)
+			if files, err := os.ReadDir(cfg.FactoryOutbox); err != nil || len(files) != 0 {
+				t.Error("outbox not drained", files, err)
+			}
+		})
+	}
 }

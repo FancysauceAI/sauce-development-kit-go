@@ -41,6 +41,20 @@ func (q *factoryQueue) scanOutbox(initial bool) {
 		q.fail(errors.New("fancysauce: cannot read factory outbox"))
 		return
 	}
+	// Claim files under each old owner's lock. Our own lock protects them
+	// until the entire scan has resolved competing records.
+	var stored, recovered []*queuedRun
+	claim := func(path string) {
+		run := q.claimBatch(path)
+		if run == nil {
+			return
+		}
+		if run.recovered && len(run.Events) == 1 {
+			recovered = append(recovered, run)
+		} else {
+			stored = append(stored, run)
+		}
+	}
 	prefix := q.ownerPrefix()
 	for _, entry := range entries {
 		if q.client.closed.Load() {
@@ -49,7 +63,7 @@ func (q *factoryQueue) scanOutbox(initial bool) {
 		name := entry.Name()
 		path := filepath.Join(q.dir, name)
 		if entry.IsDir() && q.owner != nil && strings.HasPrefix(name, prefix) && path != q.owner.Name() {
-			q.recoverOwner(path)
+			q.recoverOwner(path, claim)
 			continue
 		}
 		if !initial || !entry.Type().IsRegular() {
@@ -64,28 +78,29 @@ func (q *factoryQueue) scanOutbox(initial bool) {
 			continue
 		}
 		if isBatch(name) {
-			q.restoreBatch(path)
+			claim(path)
 		}
 	}
+	q.restoreBatches(stored, recovered)
 }
 
 func isBatch(name string) bool {
 	return strings.HasPrefix(name, "factory-") && strings.HasSuffix(name, ".json")
 }
 
-func (q *factoryQueue) restoreBatch(path string) {
+func (q *factoryQueue) claimBatch(path string) *queuedRun {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return // Another sender finished this file after ReadDir.
+		return nil // Another sender finished this file after ReadDir.
 	}
 	var f outboxFile
 	if err != nil || json.Unmarshal(data, &f) != nil || f.Endpoint == "" || len(f.Batch.Events)+len(f.Batch.Evidence) == 0 {
 		q.fail(fmt.Errorf("fancysauce: cannot restore factory batch %q", filepath.Base(path)))
-		return
+		return nil
 	}
 	if f.Endpoint != q.endpoint {
 		q.warn("factory outbox contains batches for another endpoint")
-		return
+		return nil
 	}
 	if q.owner != nil {
 		// Claim the pending batch while the previous owner's lock is held.
@@ -94,39 +109,73 @@ func (q *factoryQueue) restoreBatch(path string) {
 			if !errors.Is(err, os.ErrNotExist) {
 				q.fail(errors.New("fancysauce: cannot claim factory batch"))
 			}
-			return
+			return nil
 		}
 		path = dst
 	}
-	if f.Recovered && len(f.Batch.Events) == 1 {
-		if _, _, err := q.rememberEnd(f.Batch.Events[0]); errors.Is(err, ErrObservationConflict) {
-			// The replacement already knows a verdict or another final end.
-			// Discard the synthetic cancellation so it cannot replay later.
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				q.fail(errors.New("fancysauce: cannot remove conflicting recovered end"))
+	return &queuedRun{Batch: f.Batch, file: path, recovered: f.Recovered}
+}
+
+func (q *factoryQueue) restoreBatches(stored, recovered []*queuedRun) {
+	// A scan can exceed the bounded end cache. Keep its decisions until
+	// every synthetic cancellation has been checked, regardless of order.
+	known := make(map[string]bool)
+	q.mu.Lock()
+	for _, run := range recovered {
+		e := run.Events[0]
+		id := observationKey(e.Scope, e.Observation, "finish")
+		known[id] = q.ends[id] != nil
+	}
+	for _, run := range stored {
+		for _, e := range run.Events {
+			if e.Observation.Status == "running" {
+				continue
 			}
-			return
+			id := observationKey(e.Scope, e.Observation, "finish")
+			if _, recovering := known[id]; recovering {
+				known[id] = true
+			}
+			end := q.endFor(id)
+			record := &end.finish
+			if e.EventKey == observationKey(e.Scope, e.Observation, "outcome") {
+				record = &end.outcome
+			}
+			if *record == nil {
+				*record = snapshot(e.Observation)
+			}
 		}
 	}
-	run := &queuedRun{Batch: f.Batch, file: path, recovered: f.Recovered}
+	var discard []string
+	for _, run := range recovered {
+		e := run.Events[0]
+		id := observationKey(e.Scope, e.Observation, "finish")
+		if known[id] {
+			discard = append(discard, run.file)
+			continue
+		}
+		known[id] = true
+		q.endFor(id).finish = snapshot(e.Observation)
+		stored = append(stored, run)
+	}
+	q.mu.Unlock()
+
+	// Remove stale cancellations before delivery can retire their winners.
+	for _, path := range discard {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			q.fail(errors.New("fancysauce: cannot remove conflicting recovered end"))
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.client.closed.Load() {
-		return
-	} // The claimed file stays for the next owner.
-	// The completion may already have been delivered before the crash.
-	for _, e := range f.Batch.Events {
-		if e.EventKey == observationKey(e.Scope, e.Observation, "outcome") {
-			end := q.endFor(observationKey(e.Scope, e.Observation, "finish"))
-			if end.outcome == nil {
-				end.outcome = snapshot(e.Observation)
-			}
-		}
+		return // The claimed files stay for the next owner.
 	}
-	if q.scanTimer == nil {
-		q.append(run) // Finish the initial scan before starting delivery.
-	} else {
-		q.queue(run)
+	for _, run := range stored {
+		if q.scanTimer == nil {
+			q.append(run)
+		} else {
+			q.queue(run)
+		}
 	}
 }
 
