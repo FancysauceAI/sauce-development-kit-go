@@ -1,5 +1,7 @@
 package fancysauce
 
+import "context"
+
 // FactoryReceipt reports one automatic delivery outcome. RecordType is "event"
 // or "evidence". Result is "accepted", "dropped" or "waiting" at shutdown.
 type FactoryReceipt struct {
@@ -58,4 +60,34 @@ func (q *factoryQueue) drainReceipts(shutdown bool) {
 		r.running = false
 	}
 	q.mu.Unlock()
+}
+
+// A callback already running can outlive the deadline. Discard any callbacks
+// that have not started, so they cannot run after Shutdown returns.
+func (q *factoryQueue) finishReceipts(ctx context.Context) error {
+	q.mu.Lock()
+	if len(q.receipts.pending) == 0 {
+		q.mu.Unlock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		q.receipts.pending = nil
+		q.mu.Unlock()
+		return err
+	}
+	q.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		q.drainReceipts(true)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		q.mu.Lock()
+		q.receipts.pending = nil
+		q.mu.Unlock()
+		return ctx.Err()
+	}
 }

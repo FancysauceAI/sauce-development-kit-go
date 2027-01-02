@@ -246,8 +246,7 @@ func (c *Client) Shutdown(ctx context.Context) error {
 	} else {
 		select {
 		case <-c.shutdown:
-			c.factory.drainReceipts(true)
-			return c.shutdownErr
+			return c.finishShutdown(ctx)
 		default:
 		}
 		select {
@@ -256,6 +255,12 @@ func (c *Client) Shutdown(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	c.factory.drainReceipts(true)
+	return c.finishShutdown(ctx)
+}
+
+func (c *Client) finishShutdown(ctx context.Context) error {
+	if err := c.factory.finishReceipts(ctx); err != nil {
+		return errors.Join(c.shutdownErr, err)
+	}
 	return c.shutdownErr
 }

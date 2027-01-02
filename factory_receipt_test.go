@@ -2,6 +2,7 @@ package fancysauce_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -152,5 +153,40 @@ func TestReceiptCanShutdown(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("receipt deadlocked shutdown")
+	}
+}
+
+func TestShutdownReceiptDeadline(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	var calls atomic.Int32
+	endpoint := factoryReceiver(t, func(w http.ResponseWriter, _ fs.Batch) { w.WriteHeader(403) })
+	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint, FactoryReceipt: func(fs.FactoryReceipt) {
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		<-release
+	}})
+	runStep(t, f, "job")
+	if err := c.ForceFlush(t.Context()); err == nil {
+		t.Fatal("expected pause")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Shutdown(ctx) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("missing callback")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || calls.Load() != 1 {
+			t.Fatal(err, calls.Load())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked receipt exceeded shutdown deadline")
 	}
 }
