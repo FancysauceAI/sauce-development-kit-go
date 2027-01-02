@@ -2,11 +2,13 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
 )
@@ -14,24 +16,75 @@ import (
 var sessionName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$`)
 var collectorData = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview|-staging)?(-[a-zA-Z0-9_.-]+)?$`)
 
-// SessionStart writes its marker inside the installation that handled this
-// session. Neither a plugin listing nor a path supplied by a CLI proves that.
+// A fresh session creates a directory. For a resume, remember the regular
+// files before starting the CLI and require a new or rewritten file.
+type sessionProof struct {
+	session string
+	before  map[string]os.FileInfo
+	invalid bool
+}
+
+var resuming sync.Map
+
+func beginResume(home, id string) (sessionProof, func(), error) {
+	canonical, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		canonical = home
+	}
+	key := filepath.Join(canonical, id)
+	if _, busy := resuming.LoadOrStore(key, true); busy {
+		return sessionProof{}, nil, errors.New("agent: session already resuming")
+	}
+	before := map[string]os.FileInfo{}
+	_, err = scanSession(fs.Job{}, home, id, before)
+	return sessionProof{session: id, before: before, invalid: err != nil}, func() { resuming.Delete(key) }, nil
+}
+
 func sessionInstall(job fs.Job, home, session string) string {
-	if !sessionName.MatchString(session) || !filepath.IsLocal(session) {
+	id, _ := scanSession(job, home, session, nil)
+	return id
+}
+
+func (p sessionProof) installation(job fs.Job, home, session string) string {
+	if p.session == "" {
+		return sessionInstall(job, home, session)
+	}
+	if p.invalid || p.session != session {
 		return ""
 	}
-	dir, err := filepath.EvalSymlinks(filepath.Join(home, "plugins", "data"))
+	now := map[string]os.FileInfo{}
+	id, err := scanSession(job, home, session, now)
 	if err != nil {
 		return ""
+	}
+	for path, info := range now {
+		old := p.before[path]
+		if old == nil || !os.SameFile(old, info) || old.Size() != info.Size() || !old.ModTime().Equal(info.ModTime()) {
+			return id
+		}
+	}
+	return ""
+}
+
+func scanSession(job fs.Job, home, session string, files map[string]os.FileInfo) (string, error) {
+	if !sessionName.MatchString(session) || !filepath.IsLocal(session) {
+		return "", os.ErrInvalid
+	}
+	dir, err := filepath.EvalSymlinks(filepath.Join(home, "plugins", "data"))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
 	}
 	data, err := os.OpenRoot(dir)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer data.Close()
 	entries, err := iofs.ReadDir(data.FS(), ".")
 	if err != nil {
-		return ""
+		return "", err
 	}
 	var match string
 	for _, entry := range entries {
@@ -40,22 +93,46 @@ func sessionInstall(job fs.Job, home, session string) string {
 		}
 		folder, err := data.OpenRoot(entry.Name())
 		if err != nil {
-			return ""
+			return "", err
 		}
-		info, err := folder.Lstat(filepath.Join("state", "sessions", session))
-		folder.Close()
+		path := filepath.Join("state", "sessions", session)
+		info, err := folder.Lstat(path)
 		if os.IsNotExist(err) {
+			folder.Close()
 			continue
 		}
 		if err != nil || !info.IsDir() || match != "" {
-			return ""
+			folder.Close()
+			return "", os.ErrInvalid
 		}
 		match = entry.Name()
+		if files != nil {
+			err = iofs.WalkDir(folder.FS(), filepath.ToSlash(path), func(name string, d iofs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if d.Type().IsRegular() {
+					// On Go 1.24, DirEntry.Info can resolve relative to the process cwd.
+					info, err := folder.Lstat(filepath.FromSlash(name))
+					if err != nil {
+						return err
+					}
+					if info.Mode().IsRegular() {
+						files[match+"/"+name] = info
+					}
+				}
+				return nil
+			})
+		}
+		folder.Close()
+		if err != nil {
+			return "", err
+		}
 	}
 	if match == "" {
-		return ""
+		return "", nil
 	}
-	return job.CollectorInstallID(installID(data, match))
+	return job.CollectorInstallID(installID(data, match)), nil
 }
 
 func installID(data *os.Root, name string) string {

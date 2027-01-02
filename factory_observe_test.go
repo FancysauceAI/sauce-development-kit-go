@@ -1,6 +1,7 @@
 package fancysauce_test
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"reflect"
@@ -69,5 +70,42 @@ func TestObserveConflicts(t *testing.T) {
 		if err := observe(status); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestObserveCrashedAgent(t *testing.T) {
+	started := make(chan fs.Observation, 1)
+	endpoint := factoryReceiver(t, func(w http.ResponseWriter, b fs.Batch) {
+		for _, e := range b.Events {
+			if e.Observation.Status == "running" {
+				started <- e.Observation
+			}
+		}
+		w.WriteHeader(204)
+	})
+	c, f := deliveryClient(t, fs.Config{Endpoint: endpoint})
+	step := fs.Step{Name: "build"}
+	func() {
+		defer func() {
+			if recover() != "crash" {
+				t.Fatal("expected interrupted callback")
+			}
+		}()
+		_, _ = f.Job("run").Claude(t.Context(), step, func(context.Context, []string) (fs.Result, error) { panic("crash") })
+	}()
+	if err := c.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var obs fs.Observation
+	select {
+	case obs = <-started:
+	default:
+		t.Fatal("missing start")
+	}
+	_, next := deliveryClient(t, fs.Config{Endpoint: endpoint})
+	obs.Status, obs.EndedAt = "failed", obs.StartedAt.Add(time.Second)
+	b, err := next.Job("run").Observe(t.Context(), step, obs)
+	if err != nil || len(b.Events) != 1 || !reflect.DeepEqual(b.Events[0].Observation, obs) || len(b.Evidence) > 0 {
+		t.Fatal("wrong recovered step", err)
 	}
 }

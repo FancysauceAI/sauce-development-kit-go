@@ -191,7 +191,7 @@ func (a Claude) installed(ctx context.Context, env []string) (bool, error) {
 			if len(data) > maxFrame {
 				return errors.New("agent: excessive plugin list")
 			}
-			if json.Valid(data) {
+			if strings.HasSuffix(strings.TrimSpace(s.lines.Text()), "]") && json.Valid(data) {
 				return json.Unmarshal(data, &plugins)
 			}
 		}

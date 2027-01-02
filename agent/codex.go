@@ -18,6 +18,8 @@ import (
 type Codex struct {
 	Worker
 	CodexHome, Sandbox string
+	// ServiceTier applies only to the new turn.
+	ServiceTier string
 	// Config supplies Codex -c overrides as TOML values. SDK settings take precedence.
 	Config   map[string]string `json:"-"`
 	PluginID string
@@ -31,6 +33,10 @@ type Codex struct {
 func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string) (Result, error) {
 	var result Result
 	w, err := a.Worker.validate()
+	if err != nil {
+		return result, err
+	}
+	schema, err := compileSchema(w.OutputSchema)
 	if err != nil {
 		return result, err
 	}
@@ -77,9 +83,22 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 		} else if w.BaseURL != "" {
 			args = append(args, "-c", "openai_base_url="+strconv.Quote(w.BaseURL))
 		}
+		srv := server{sandbox: a.Sandbox, tier: a.ServiceTier, schema: schema}
+		if collecting(job) && w.Resume != "" {
+			proof, release, err := beginResume(home, w.Resume)
+			if err != nil {
+				return ids, err
+			}
+			defer release()
+			srv.proof = proof
+		}
 		err := w.execute(ctx, "codex", args, env, func(s stream) error {
-			return (&server{stream: s, sandbox: a.Sandbox}).turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
+			srv.stream = s
+			return srv.turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
 		})
+		if result.Native == nil {
+			result.Native = srv.native
+		}
 		result.InstallID, result.Requests = ids.InstallID, ids.Requests
 		return ids, err
 	})
@@ -109,8 +128,20 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			return err
 		}
 	}
-	rawEvents = rawEvents && reviewed != nil
-	params := map[string]any{"cwd": w.Dir, "ephemeral": w.Ephemeral, "experimentalRawEvents": rawEvents}
+	rawEvents = rawEvents && (reviewed != nil || collector.job == (fs.Job{}))
+	method := "thread/start"
+	params := map[string]any{"cwd": w.Dir}
+	if w.Resume != "" {
+		method = "thread/resume"
+		params["threadId"] = w.Resume
+		params["excludeTurns"] = true
+	} else {
+		params["ephemeral"] = w.Ephemeral
+		params["experimentalRawEvents"] = rawEvents
+	}
+	if w.AppendSystemPrompt != "" {
+		params["developerInstructions"] = w.AppendSystemPrompt
+	}
 	if w.Model != "" {
 		params["model"] = w.Model
 	}
@@ -138,12 +169,12 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		}
 		params["config"] = map[string]any{"mcp_servers": servers}
 	}
-	start, err := s.request("thread/start", params)
+	start, err := s.request(method, params)
 	if err != nil {
 		return err
 	}
 	thread := start.Thread.ID
-	if thread == "" || (w.APIKey != "" && start.ModelProvider != "factory") {
+	if thread == "" || (w.Resume != "" && thread != w.Resume) || (w.APIKey != "" && start.ModelProvider != "factory") {
 		return errors.New("agent: unexpected Codex thread or model provider")
 	}
 	out.SessionID = thread
@@ -168,7 +199,17 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		}
 	}
 	input := []any{map[string]any{"type": "text", "text": prompt, "text_elements": []any{}}}
-	started, err := s.request("turn/start", map[string]any{"threadId": thread, "input": input})
+	turnParams := map[string]any{"threadId": thread, "input": input}
+	if s.schema != nil {
+		turnParams["outputSchema"] = w.OutputSchema
+	}
+	if w.Effort != "" {
+		turnParams["effort"] = w.Effort
+	}
+	if s.tier != "" {
+		turnParams["serviceTierForTurn"] = s.tier
+	}
+	started, err := s.request("turn/start", turnParams)
 	if err != nil {
 		return err
 	}
@@ -177,15 +218,24 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 		return errors.New("agent: missing Codex turn ID")
 	}
 	completed := map[string]bool{}
-	var responses codexResponses
+	responses := codexResponses{resumed: w.Resume != ""}
+	model := start.Model
+	if model == "" {
+		model = w.Model
+	}
+	var counts turnCounts
+	defer func() { out.Usage = counts.usage() }()
 	// Only the completed turn can establish the collector UUIDs. Preserve
 	// native IDs on an interrupted stream, without publishing them early.
 	defer func() {
+		if collector.job == (fs.Job{}) && ids.NoCollector {
+			ids.Requests = responses.native
+		}
 		if hooks != nil && ids.InstallID != "" && ids.NoCollector && len(responses.native) > 0 {
 			ids.SessionID, ids.Requests, ids.NoCollector = thread, responses.native, false
 		}
 	}()
-	var messages []string
+	var answer codexAnswer
 	for {
 		var f frame
 		if len(s.early) > 0 {
@@ -217,27 +267,36 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			}
 			completed[r.EventName] = true
 			if r.EventName == "sessionStart" {
-				ids.InstallID = sessionInstall(collector.job, collector.home, thread)
+				ids.InstallID = s.proof.installation(collector.job, collector.home, thread)
 				if ids.InstallID != "" {
 					fs.ReportProgress(s.ctx, fs.Result{InstallID: ids.InstallID, SessionID: thread})
 				}
 			}
+		case "model/rerouted":
+			if p.TurnID == turn && p.ToModel != "" {
+				model = p.ToModel
+			}
 		case "rawResponse/completed":
 			if rawEvents && p.TurnID == turn {
 				responses.add(turn, p.ResponseID, p.Usage)
+				counts.raw(model, p.ResponseID, p.Usage)
 			}
 		case "thread/tokenUsage/updated":
-			if rawEvents && p.TurnID == turn {
-				responses.checkpoint(p.TokenUsage)
+			if p.TurnID == turn {
+				counts.update(model, p.TokenUsage)
+				if rawEvents {
+					responses.checkpoint(p.TokenUsage)
+				}
 			}
 		case "item/completed":
-			if p.TurnID == turn && p.Item.Type == "agentMessage" {
-				messages = append(messages, p.Item.Text)
+			if p.TurnID == turn {
+				answer.add(p.Item)
 			}
 		case "turn/completed":
 			var final struct {
 				ID, Status string
-				Items      []struct{ Type, Text string }
+				Items      []codexItem
+				Error      *codexError
 			}
 			if err := json.Unmarshal(p.Turn, &final); err != nil {
 				return errors.New("agent: invalid Codex turn")
@@ -245,11 +304,20 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			if final.ID != turn {
 				continue
 			}
+			out.Native = slices.Clone(p.Turn)
+			for _, item := range final.Items {
+				answer.add(item)
+			}
+			out.Text = answer.text
+			var failure error
+			if final.Status != "completed" {
+				failure = final.Error.failure(s.retryAt)
+			}
 			for event := range hooks {
 				// A failed turn may not invoke Stop. Keep any native response IDs.
 				if !completed[event] && (event != "stop" || final.Status == "completed") {
 					hooks = nil
-					if w.RequireCollector {
+					if w.RequireCollector && failure == nil {
 						return errors.New("agent: missing Codex collector hook completion")
 					}
 					break
@@ -257,9 +325,9 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			}
 			if hooks != nil {
 				if ids.InstallID == "" {
-					ids.InstallID = sessionInstall(collector.job, collector.home, thread)
+					ids.InstallID = s.proof.installation(collector.job, collector.home, thread)
 				}
-				if ids.InstallID == "" && w.RequireCollector {
+				if ids.InstallID == "" && w.RequireCollector && failure == nil {
 					return errors.New("agent: unverified Codex collector session")
 				}
 				if ids.InstallID != "" {
@@ -268,20 +336,10 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 					ids.Requests = responses.requests(thread, final.Status == "completed")
 				}
 			}
-			out.Native = slices.Clone(p.Turn)
-			if len(final.Items) > 0 {
-				messages = nil
+			if failure != nil {
+				return failure
 			}
-			for _, item := range final.Items {
-				if item.Type == "agentMessage" {
-					messages = append(messages, item.Text)
-				}
-			}
-			out.Text = strings.Join(messages, "\n")
-			if final.Status != "completed" {
-				return errors.New("agent: Codex turn failed")
-			}
-			return nil
+			return out.answer(s.schema, []byte(out.Text))
 		}
 	}
 }

@@ -17,6 +17,11 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 
 | Field | Effect |
 | --- | --- |
+| `Worker.Start` | Provide a [custom launcher](#custom-launchers-and-one-off-tasks) for each CLI process. |
+| `Worker.OutputSchema` | Supply a self-contained JSON Schema. The SDK validates the final JSON locally. Claude also receives the schema on the command line. |
+| `Worker.Effort` | Select a reasoning effort supported by the model, such as `"low"`. |
+| `Worker.AppendSystemPrompt` | Append Claude instructions using a private temporary file, or supply Codex developer instructions over stdin. |
+| `Worker.Resume` | Continue a saved session by ID in the same CLI configuration. Incompatible with `Ephemeral`. |
 | `Worker.Home` | Set the worker's home, including the collector's sign-in location. |
 | `Worker.Dir` | Change the working directory. |
 | `Worker.Executable` | Pin the executable instead of finding `claude` or `codex` on `PATH`. |
@@ -32,15 +37,51 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Claude.SettingSources` | Choose setting sources such as `user`, `project` and `local`. Nil keeps defaults. An empty slice selects none. |
 | `Claude.PluginDirs` | Add local plugins. The SDK stages only recognized hooks from a local collector bundle and skips it if a collector is already enabled. |
 | `Claude.Tools` | Choose available built-in tools. Nil keeps defaults. An empty slice disables them. |
+| `Claude.AllowedTools`, `Claude.DisallowedTools` | Apply CLI permission rules to the available tools. |
+| `Claude.PermissionMode` | Choose a CLI permission mode, such as `"dontAsk"`. Interactive decisions remain unavailable. |
 | `Claude.MaxTurns` | Set Claude's turn limit. Zero leaves it to the CLI. |
 | `Codex.CodexHome` | Override `CODEX_HOME`, normally `~/.codex`. |
 | `Codex.Sandbox` | Set the thread sandbox, for example `"read-only"` or `"workspace-write"`. |
+| `Codex.ServiceTier` | Override the service tier only for this turn. |
 | `Codex.Config` | Pass TOML values as `-c key=value` in sorted key order. SDK settings win on duplicate keys. |
 | `Codex.PluginID` | Require a particular collector plugin ID including its marketplace suffix for attribution. |
 | `Codex.ManagedHook` | Pin an absolute, operator-provisioned wrapper path. The SDK discovers managed `fancysauce.sh` and known channel variants automatically. |
 | `Codex.DisableRawEvents` | Keep session attribution and skip raw provider response IDs. |
 
 Codex runs one app-server turn. Use `Config` for features such as the shell, web search, apps or individual plugins. These keys belong to [Codex](https://developers.openai.com/codex/config-reference/) and can change with its version. Claude receives MCP servers over stdin during initialization. Nonempty overrides require Claude Code 2.1.326 or later. Keep secrets out of command-line options.
+
+## Structured turns
+
+```go
+worker := agent.Worker{
+    OutputSchema: json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}`),
+    Effort: "low", AppendSystemPrompt: "Report whether the check passed.",
+    Resume: previous.SessionID,
+}
+review := agent.Codex{Worker: worker, ServiceTier: "default"}
+out, err := review.Run(ctx, job, fancysauce.Step{Name: "verify"}, prompt)
+var failure *agent.TurnError
+if errors.As(err, &failure) && failure.Kind == agent.SessionNotFound {
+    // Decide whether to start a fresh conversation.
+}
+if err != nil {
+    return err
+}
+return json.Unmarshal(out.Output, &answer)
+```
+
+Omit `Resume` to start a session. `Text` holds the final answer. With a schema,
+missing or invalid JSON returns `agent.MissingOutput` and leaves `Output` empty.
+Use `errors.As` for turn failures and `errors.Is` for cancellation and deadlines.
+`TurnError.Message` and `Result.Native` can contain private provider output.
+A zero `RetryAt` means no retry time was reported. A denied tool alone can
+still lead to a successful turn.
+
+`Result.Usage` is keyed by model and covers only the current turn. Input
+excludes cache reads and writes. Cost is nil when unavailable. Claude reports
+per-model deltas. Codex reports request counts separately from collector
+identities, including when raw events are disabled. Resumed threads may lack
+raw response IDs because Codex does not offer the raw-event switch on resume.
 
 ## Custom launchers and one-off tasks
 
@@ -91,6 +132,12 @@ Use a trusted, immutable Claude collector bundle. The SDK checks the Go launcher
 ## Collection and delivery
 
 Before sending the prompt, strict mode checks Claude's loaded collector or Codex's trusted directory and thread hooks. Only after session startup can the SDK verify that exactly one collector data folder contains `state/sessions/<session id>`. It reads that folder's `install.json` and checks again at turn end if needed. Strict mode returns an error if proof is missing or ambiguous, even when the prompt has already been sent. `Deployment.InstallID` overrides the ID only. It cannot establish session ownership or grant hook trust.
+
+On resume the SDK snapshots file metadata under the session folder before
+launch. Proof requires a new or replaced regular file or a change in its size
+or modification time, such as an updated transcript cursor. The SDK rejects
+overlapping collection for the same session in one process. Serialize resumes
+across processes so another writer cannot supply that change.
 
 A missing, ambiguous or unverified collector triggers one warning per CLI per client. The SDK sends the step without launch evidence, session links or provider IDs. Failures in unrelated hooks do not invalidate the collector. Strict mode can also return a runtime error if the collector changes or fails after startup. Local transcripts and rollouts can contain prompts and answers. Set an appropriate retention policy.
 

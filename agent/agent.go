@@ -22,7 +22,14 @@ import (
 // Worker overrides the local CLI defaults for one invocation.
 type Worker struct {
 	// Start replaces local process creation, including Claude plugin discovery.
-	Start               func(context.Context, Command) (Process, error) `json:"-"`
+	Start func(context.Context, Command) (Process, error) `json:"-"`
+	// Resume continues an existing session. It requires persistence.
+	Resume string
+	Effort string
+	// AppendSystemPrompt augments the default instructions.
+	AppendSystemPrompt string `json:"-"`
+	// OutputSchema constrains the final answer and is validated locally.
+	OutputSchema        json.RawMessage
 	Home, Dir, Model    string
 	APIKey              string `json:"-"`
 	BaseURL, Executable string
@@ -41,6 +48,12 @@ type Worker struct {
 // Result keeps the provider output separate from the batch. Only Batch is
 // suitable for ingestion, including when the call returns an error.
 type Result struct {
+	// Output contains only validated structured answers.
+	Output json.RawMessage
+	// Usage is keyed by the model that served each request in this turn.
+	Usage map[string]Usage
+
+	// Text is the final answer, excluding progress messages.
 	Text      string
 	SessionID string
 	InstallID string
@@ -52,6 +65,9 @@ type Result struct {
 }
 
 func (w Worker) validate() (Worker, error) {
+	if w.Resume != "" && (w.Ephemeral || !sessionName.MatchString(w.Resume) || !filepath.IsLocal(w.Resume)) {
+		return w, errors.New("agent: resume requires a persistent session ID")
+	}
 	if w.Home == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -134,6 +150,8 @@ func (w Worker) environment(extra []string) []string {
 	return append(env, extra...)
 }
 
+var errWorkerClosed = errors.New("agent: worker closed before completing turn")
+
 const maxFrame = 64 << 20
 
 type stream struct {
@@ -151,7 +169,7 @@ func (s stream) read(dst any) (json.RawMessage, error) {
 		if err := s.lines.Err(); err != nil {
 			return nil, err
 		}
-		return nil, errors.New("agent: worker closed before completing turn")
+		return nil, errWorkerClosed
 	}
 	raw := s.lines.Bytes()
 	if err := json.Unmarshal(raw, dst); err != nil {

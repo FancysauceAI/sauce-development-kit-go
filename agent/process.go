@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -56,6 +57,9 @@ func startLocal(ctx context.Context, c Command) (Process, error) {
 }
 
 func (w Worker) execute(ctx context.Context, binary string, args, env []string, run func(stream) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if w.Executable != "" {
 		binary = w.Executable
 	}
@@ -70,7 +74,7 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("agent: start worker: %w", err)
+		return turnError(fmt.Errorf("agent: start worker: %w", err), ProcessExit)
 	}
 	if proc.Stdin == nil || proc.Stdout == nil || proc.Stop == nil || proc.Wait == nil {
 		if proc.Stdin != nil {
@@ -82,7 +86,7 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 		if proc.Stop != nil {
 			_ = proc.Stop()
 		}
-		return errors.New("agent: incomplete worker process")
+		return turnError(errors.New("agent: incomplete worker process"), ProcessExit)
 	}
 	closeInput := sync.OnceFunc(func() { proc.Stdin.Close() })
 	closeOutput := sync.OnceFunc(func() { proc.Stdout.Close() })
@@ -91,8 +95,9 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	defer interrupt()
 	exited, done := make(chan struct{}), make(chan struct{})
 	defer close(done)
+	var waitErr error
 	go func() {
-		_ = proc.Wait()
+		waitErr = proc.Wait()
 		close(exited)
 		// A descendant can keep either pipe open after the CLI dies.
 		select {
@@ -104,7 +109,9 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	}()
 	lines := bufio.NewScanner(proc.Stdout)
 	lines.Buffer(make([]byte, 64<<10), maxFrame)
-	err = run(stream{ctx, proc.Stdin, lines})
+	if err = ctx.Err(); err == nil {
+		err = run(stream{ctx, proc.Stdin, lines})
+	}
 	closeInput()
 	if err == nil {
 		select {
@@ -119,5 +126,11 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return err
+	if errors.Is(err, errWorkerClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, os.ErrClosed) || errors.Is(err, syscall.EPIPE) {
+		if waitErr != nil {
+			err = errors.Join(err, waitErr)
+		}
+		return turnError(err, ProcessExit)
+	}
+	return turnError(err, Other)
 }

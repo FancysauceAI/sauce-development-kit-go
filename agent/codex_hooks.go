@@ -41,10 +41,10 @@ type codexReply struct {
 	Config *struct {
 		Servers map[string]json.RawMessage `json:"mcp_servers"`
 	}
-	ModelProvider string
-	Thread        struct{ ID string }
-	Turn          struct{ ID string }
-	Data          []struct {
+	Model, ModelProvider string
+	Thread               struct{ ID string }
+	Turn                 struct{ ID string }
+	Data                 []struct {
 		Hooks  []hook
 		Errors []json.RawMessage
 	}
