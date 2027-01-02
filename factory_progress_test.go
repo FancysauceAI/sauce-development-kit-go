@@ -49,11 +49,11 @@ func joinStep(t *testing.T, events []fs.Event) fs.Observation {
 func TestProgressJoin(t *testing.T) {
 	job := client(t, "worker").Job("job")
 	seen := map[string]bool{}
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		status string
 		err    error
 	}{{"completed", nil}, {"failed", errors.New("worker failed")}, {"cancelled", context.Canceled}} {
-		step := fs.Step{Name: "build", ParentStepID: "plan/1", Handoff: &fs.Handoff{IntegrationID: "scheduler", Host: "other", ExecutionID: "parent"}}
+		step := fs.Step{Name: "build", Attempt: i + 1, ParentStepID: "plan/1", Handoff: &fs.Handoff{IntegrationID: "scheduler", Host: "other", ExecutionID: "parent"}}
 		var expired context.Context
 		b, err := job.Claude(t.Context(), step, func(ctx context.Context, _ []string) (fs.Result, error) {
 			expired = ctx

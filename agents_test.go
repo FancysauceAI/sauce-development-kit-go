@@ -92,7 +92,7 @@ func TestCallerOwnsExecution(t *testing.T) {
 	calls := 0
 	ctx := t.Context()
 	var launches []string
-	for _, attempt := range []int{3, 1, 1} {
+	for _, attempt := range []int{3, 1, 2} {
 		batch, err := job.Claude(ctx, fs.Step{Name: "build", Visit: 2, Attempt: attempt}, func(received context.Context, env []string) (fs.Result, error) {
 			calls++
 			if received.Done() != ctx.Done() || len(env) != 5 || !slices.Contains(env, "SOUS_RUN_ID=job-42") ||
@@ -123,12 +123,12 @@ func TestCallerOwnsExecution(t *testing.T) {
 
 func TestOnlyExactProviderIDs(t *testing.T) {
 	job := client(t, "pool-1").Job("job-42")
-	for _, r := range []fs.Result{
+	for i, r := range []fs.Result{
 		{SessionID: "thread-only"},
 		{Requests: []fs.Request{{TurnID: "t", ResponseID: "r"}}},
 		{SessionID: "thread", Requests: []fs.Request{{ResponseID: "r"}, {TurnID: "t"}, {TurnID: "t", ResponseID: "r", RequestID: "q"}, {TurnID: "t", ResponseID: "not an identifier"}}},
 	} {
-		b, err := job.Codex(t.Context(), fs.Step{Name: "review"}, func(context.Context, []string) (fs.Result, error) { return r, context.Canceled })
+		b, err := job.Codex(t.Context(), fs.Step{Name: "review", Attempt: i + 1}, func(context.Context, []string) (fs.Result, error) { return r, context.Canceled })
 		if err != context.Canceled || len(b.Evidence) != 1 || b.Events[1].Observation.Status != "cancelled" {
 			t.Fatalf("unexpected claim %+v err %v", b, err)
 		}
@@ -156,9 +156,11 @@ func TestInvalidInputNeverStartsWorker(t *testing.T) {
 func TestCodexEventUUID(t *testing.T) {
 	const uuid = "4ceb4b67-6715-5b3e-f497-cb440068e1b8"
 	job := client(t, "worker").Job("job")
+	attempt := 0
 	run := func(event string) fs.Batch {
+		attempt++
 		t.Helper()
-		b, err := job.Codex(t.Context(), fs.Step{Name: "review"}, func(context.Context, []string) (fs.Result, error) {
+		b, err := job.Codex(t.Context(), fs.Step{Name: "review", Attempt: attempt}, func(context.Context, []string) (fs.Result, error) {
 			req := fs.Request{TurnID: "turn", ResponseID: "response", EventUUID: event}
 			return fs.Result{SessionID: "thread", Requests: []fs.Request{req, req}}, nil
 		})

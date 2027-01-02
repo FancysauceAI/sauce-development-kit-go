@@ -227,11 +227,11 @@ func TestRunDeliversFailedTurns(t *testing.T) {
 	dir, _, _ := claudeFixture(t)
 	w := Worker{Home: t.TempDir(), Dir: t.TempDir(), Model: "test", APIKey: "provider", Executable: filepath.Join(t.TempDir(), "missing")}
 	var keys []string
-	for _, run := range []func(context.Context, fs.Job, fs.Step, string) (Result, error){
+	for i, run := range []func(context.Context, fs.Job, fs.Step, string) (Result, error){
 		Claude{Worker: w, PluginDirs: []string{dir}}.Run,
 		Codex{Worker: w, PluginID: "fancysauce-savings@test"}.Run,
 	} {
-		out, err := run(t.Context(), f.Job("job"), fs.Step{Name: "build"}, "hello")
+		out, err := run(t.Context(), f.Job("job"), fs.Step{Name: "build", Attempt: i + 1}, "hello")
 		if !errors.Is(err, os.ErrNotExist) || len(out.Batch.Events) != 2 {
 			t.Fatal("expected worker start failure and batch", err)
 		}

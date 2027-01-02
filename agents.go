@@ -87,7 +87,13 @@ func (client *Client) Factory(c Deployment) (*Factory, error) {
 	}, nil
 }
 
-func (f *Factory) Job(id string) Job { return Job{factory: f, id: id} }
+func (f *Factory) Job(id string) Job {
+	// An invalid factory must never construct a standalone job.
+	if f == nil {
+		f = &Factory{}
+	}
+	return Job{factory: f, id: id}
+}
 
 // Run scopes a job handle to the supplied callback. Use Job for longer-lived jobs.
 func (f *Factory) Run(id string, work func(Job) error) error {
@@ -150,6 +156,9 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	if err != nil {
 		return Batch{}, err
 	}
+	if j.factory.client.factory.ended(j.factory.scope, obs) {
+		return Batch{}, ErrObservationConflict
+	}
 	obs.Role = "agent"
 	if step.LaunchID == "" {
 		step.LaunchID = rand.Text()
@@ -187,7 +196,13 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	}
 	p.mu.Lock()
 	p.done = true
-	p.record(result, &obs)
+	if conflict := p.record(result, &obs); conflict != nil {
+		if err == nil {
+			err = conflict
+		} else {
+			err = errors.Join(err, conflict)
+		}
+	}
 	batch := p.batch
 	p.batch, p.seen = Batch{}, nil
 	p.mu.Unlock()

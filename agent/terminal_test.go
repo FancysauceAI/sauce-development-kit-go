@@ -206,6 +206,12 @@ var claudeArgs = []string{"--print", "--verbose", "--input-format", "stream-json
 var codexArgs = []string{"app-server", "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false"}
 var step = fs.Step{Name: "build", LaunchID: "launch"}
 
+func attempt(n int) fs.Step {
+	s := step
+	s.Attempt = n
+	return s
+}
+
 func physicalDir(t *testing.T) string {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -260,8 +266,8 @@ func TestTerminalDefaults(t *testing.T) {
 	base := terminal(t)
 	warnings := 0
 	job := testJob(t, "", func(string) { warnings++ })
-	for range 2 {
-		for _, claude := range []bool{true, false} {
+	for i := range 2 {
+		for j, claude := range []bool{true, false} {
 			env := maps.Clone(base)
 			args, script, run := codexArgs, codexPlain, Codex{}.Run
 			if claude {
@@ -273,7 +279,7 @@ func TestTerminalDefaults(t *testing.T) {
 				env["CODEX_HOME"] = os.Getenv("CODEX_HOME")
 			}
 			put(t, "dialogue", script)
-			out, err := run(t.Context(), job, step, "hello")
+			out, err := run(t.Context(), job, attempt(2*i+j+1), "hello")
 			if err != nil || out.Text != "done" || out.SessionID == "" || len(out.Batch.Events) != 2 || len(out.Batch.Evidence) != 0 || len(out.Batch.Events[0].Observation.Links) != 0 {
 				t.Fatal("missing collector must keep only the step", out, err)
 			}
@@ -318,7 +324,7 @@ func TestClaudeOverrides(t *testing.T) {
 		t.Fatal("missing MCP initialization")
 	}
 	put(t, "dialogue", claudePlain)
-	if _, err := a.Run(t.Context(), job, step, "withhold"); err == nil {
+	if _, err := a.Run(t.Context(), job, attempt(2), "withhold"); err == nil {
 		t.Fatal("missing MCP acknowledgement")
 	}
 	if _, frames := recorded(t, "."); strings.Contains(frames, "withhold") {
@@ -326,7 +332,7 @@ func TestClaudeOverrides(t *testing.T) {
 	}
 	// Pinning only a home preserves the process's explicit CLI config.
 	put(t, "dialogue", claudePlain)
-	if _, err := (Claude{Worker: Worker{Home: home}}).Run(t.Context(), job, step, "hello"); err != nil {
+	if _, err := (Claude{Worker: Worker{Home: home}}).Run(t.Context(), job, attempt(3), "hello"); err != nil {
 		t.Fatal(err)
 	}
 	delete(env, "EXPLICIT")
@@ -362,7 +368,7 @@ func TestCodexOverrides(t *testing.T) {
 	}
 	// Overriding the URL alone must keep the normal login.
 	put(t, "dialogue", codexPlain)
-	if _, err := (Codex{Worker: Worker{BaseURL: "http://localhost:1234", Env: []string{"OPENAI_API_KEY"}}}).Run(t.Context(), job, step, "hello"); err != nil {
+	if _, err := (Codex{Worker: Worker{BaseURL: "http://localhost:1234", Env: []string{"OPENAI_API_KEY"}}}).Run(t.Context(), job, attempt(2), "hello"); err != nil {
 		t.Fatal(err)
 	}
 	delete(env, "FACTORY_MODEL_KEY")
@@ -391,7 +397,7 @@ read
 		fmt.Fprintf(&requests, "{\"id\":%d,\"method\":%q,\"params\":{}}\nread\n", 100+i, method)
 	}
 	put(t, "dialogue", strings.Replace(dialogue, codexDone, requests.String()+codexDone, 1))
-	out, err = (Codex{}).Run(t.Context(), job, step, "hello")
+	out, err = (Codex{}).Run(t.Context(), job, attempt(2), "hello")
 	_, frames = recorded(t, ".")
 	if err != nil || out.Text != "done" {
 		t.Fatal(err, frames)
@@ -409,9 +415,9 @@ func TestClaudeProviderSettings(t *testing.T) {
 	terminal(t)
 	job := testJob(t, "", nil)
 	put(t, filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "settings.json"), `{"env":{"ANTHROPIC_BASE_URL":"https://settings.example","ANTHROPIC_API_KEY":"settings-key"}}`)
-	for _, w := range []Worker{{APIKey: "caller-key"}, {BaseURL: "https://caller.example"}, {}} {
+	for i, w := range []Worker{{APIKey: "caller-key"}, {BaseURL: "https://caller.example"}, {}} {
 		put(t, "dialogue", claudePlain)
-		if _, err := (Claude{Worker: w}).Run(t.Context(), job, step, "hello"); err != nil {
+		if _, err := (Claude{Worker: w}).Run(t.Context(), job, attempt(i+1), "hello"); err != nil {
 			t.Fatal(err)
 		}
 		inv, _ := recorded(t, ".")
@@ -449,7 +455,7 @@ func TestCodexEmptyMCPServers(t *testing.T) {
 		t.Fatal("failed to replace inherited servers", frames)
 	}
 	put(t, "dialogue", strings.Replace(codexMCP, `"config":`, `"missing":`, 1))
-	if _, err := a.Run(t.Context(), job, step, "withhold"); err == nil {
+	if _, err := a.Run(t.Context(), job, attempt(2), "withhold"); err == nil {
 		t.Fatal("accepted missing config")
 	}
 }
@@ -462,7 +468,7 @@ func TestLargeToolFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	put(t, "dialogue", strings.Replace(codexPlain, `{"id":5,`, "large\n"+`{"id":5,`, 1))
-	if out, err := (Codex{}).Run(t.Context(), job, step, "hello"); err != nil || out.Text != "done" {
+	if out, err := (Codex{}).Run(t.Context(), job, attempt(2), "hello"); err != nil || out.Text != "done" {
 		t.Fatal(err)
 	}
 }

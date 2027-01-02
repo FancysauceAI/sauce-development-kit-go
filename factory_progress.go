@@ -39,17 +39,22 @@ func (p *stepProgress) event(kind string, obs Observation) Event {
 		EventKey: key(kind, l.TenantID, l.IntegrationID, l.Host, l.LaunchID)}
 }
 
-func (p *stepProgress) record(r Result, final *Observation) {
+func (p *stepProgress) record(r Result, final *Observation) error {
 	var delta Batch
 	if !r.NoCollector {
 		p.identities(&delta, r, final == nil)
 	}
 	if final != nil {
-		delta.Events = append(delta.Events, p.event("finish", p.linked(*final)))
+		end := p.event("finish", p.linked(*final))
+		if err := p.job.factory.client.factory.rememberEnd(end); err != nil {
+			return err
+		}
+		delta.Events = append(delta.Events, end)
 	}
 	if len(delta.Events)+len(delta.Evidence) > 0 {
 		p.queue(delta, final == nil)
 	}
+	return nil
 }
 
 // Session and installation may arrive in either order. Only the first verified

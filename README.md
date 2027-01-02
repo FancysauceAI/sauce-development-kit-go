@@ -172,10 +172,17 @@ Supply the original start time and the same job, step, visit and attempt after
 a restart. You can send the end alone, including `Role: "agent"` for a crashed
 worker. Terminal statuses are `completed`, `succeeded`, `failed`, `cancelled`
 and `skipped`. The job and step supply identities and handoff links. Replaying
-the same input produces identical records. Different ends for one attempt
-return `ErrObservationConflict` on the same client. Across processes the
-receiver detects the matching key and reports conflicts through delivery
-receipts and flush errors.
+the same input produces identical records. Each client remembers the latest 4,096 finished attempts across agent
+runs and observations. A different end for a remembered attempt returns
+`ErrObservationConflict`. Increment `Step.Attempt` for another run. A
+rejected end leaves the cache so you can send a correction.
+
+For crash recovery, save the agent's launch ID and supply it in
+`Step.LaunchID` when calling `Observe`. That gives the end the same event key
+as the agent's own end. After a restart or cache eviction the receiver can
+then report a conflict through receipts and flush errors. Without a launch ID,
+observed ends use a deterministic job, step and attempt key. They can conflict
+with each other across processes, but cannot identify an earlier agent end.
 
 ### Delivery and recovery
 

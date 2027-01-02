@@ -1,6 +1,7 @@
 package fancysauce
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"slices"
@@ -19,7 +20,8 @@ type queuedRun struct {
 }
 
 type factoryQueue struct {
-	ends          sync.Map // observed terminal event key to payload digest
+	ends          map[string]*list.Element
+	endOrder      list.List
 	client        *Client
 	send          requestFunc
 	endpoint, dir string
@@ -84,9 +86,7 @@ func (q *factoryQueue) enqueue(b Batch, progress bool) {
 	full := run.file == "" && q.memory == factoryQueueLimit
 	if full {
 		i := slices.IndexFunc(q.pending, func(r *queuedRun) bool { return r.file == "" })
-		if q.receipts.callback != nil {
-			q.notify(factoryRecords(q.pending[i:i+1]), "dropped")
-		}
+		q.notify(factoryRecords(q.pending[i:i+1]), "dropped")
 		q.pending = slices.Delete(q.pending, i, i+1)
 		q.memory--
 		q.failure = errors.New("fancysauce: factory queue full, dropped oldest in-memory batch")

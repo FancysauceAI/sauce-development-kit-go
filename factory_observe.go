@@ -1,7 +1,9 @@
 package fancysauce
 
 import (
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -47,22 +49,76 @@ func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, err
 	obs.Role, obs.Status = in.Role, in.Status
 	obs.StartedAt, obs.EndedAt = in.StartedAt.UTC(), in.EndedAt.UTC()
 	scope := j.factory.scope
-	event := Event{Scope: scope, Version: 2, Observation: obs,
-		EventKey: key("observe", phase, scope.TenantID, scope.IntegrationID, scope.Host, j.id, obs.StepID, strconv.Itoa(obs.Attempt))}
-	data, err := json.Marshal(event)
-	if err != nil {
-		return Batch{}, err
+	event := Event{Scope: scope, Version: 2, Observation: obs, EventKey: observationKey(scope, obs, phase)}
+	if phase == "finish" && step.LaunchID != "" {
+		event.EventKey = key("finish", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID)
 	}
 	q := &j.factory.client.factory
 	if phase == "finish" {
-		// Concurrent writers on this client see a conflict immediately. Other
-		// processes use the same event key and get the receiver's 409 at flush.
-		digest := key(string(data))
-		if old, loaded := q.ends.LoadOrStore(event.EventKey, digest); loaded && old != digest {
-			return Batch{}, ErrObservationConflict
+		if err := q.rememberEnd(event); err != nil {
+			return Batch{}, err
 		}
+	} else if _, err := json.Marshal(event); err != nil {
+		return Batch{}, err
 	}
 	batch := Batch{Events: []Event{event}}
 	q.enqueue(batch, false)
 	return batch, nil
+}
+
+func observationKey(scope Scope, obs Observation, phase string) string {
+	return key("observe", phase, scope.TenantID, scope.IntegrationID, scope.Host, obs.JobID, obs.StepID, strconv.Itoa(obs.Attempt))
+}
+
+// The receiver arbitrates older and cross-process conflicts. Keep recent
+// attempts in insertion order, independent of launch ID and worker type.
+const factoryEndLimit = 4096
+
+type factoryEnd struct {
+	id     string
+	digest [sha256.Size]byte
+}
+
+func (q *factoryQueue) ended(scope Scope, obs Observation) bool {
+	id := observationKey(scope, obs, "finish")
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.ends[id] != nil
+}
+
+func (q *factoryQueue) rememberEnd(e Event) error {
+	data, err := json.Marshal(e.Observation)
+	if err != nil {
+		return err
+	}
+	end := factoryEnd{observationKey(e.Scope, e.Observation, "finish"), sha256.Sum256(data)}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if old := q.ends[end.id]; old != nil {
+		if old.Value.(factoryEnd).digest != end.digest {
+			return ErrObservationConflict
+		}
+		return nil
+	}
+	if q.ends == nil {
+		q.ends = make(map[string]*list.Element)
+	}
+	if len(q.ends) == factoryEndLimit {
+		first := q.endOrder.Remove(q.endOrder.Front()).(factoryEnd)
+		delete(q.ends, first.id)
+	}
+	q.ends[end.id] = q.endOrder.PushBack(end)
+	return nil
+}
+
+// Called with q.mu held. An old rejection must not clear a newer correction.
+func (q *factoryQueue) forgetEnd(e Event) {
+	id := observationKey(e.Scope, e.Observation, "finish")
+	if entry := q.ends[id]; entry != nil {
+		data, err := json.Marshal(e.Observation)
+		if err == nil && entry.Value.(factoryEnd).digest == sha256.Sum256(data) {
+			q.endOrder.Remove(entry)
+			delete(q.ends, id)
+		}
+	}
 }

@@ -142,8 +142,8 @@ func TestCodexUntrustedAndMissing(t *testing.T) {
 		warnings := 0
 		job := testJob(t, "override", func(string) { warnings++ })
 		put(t, "dialogue", script)
-		for _, strict := range []bool{false, true} {
-			out, err := (Codex{Worker: Worker{RequireCollector: strict}}).Run(t.Context(), job, step, "private")
+		for i, strict := range []bool{false, true} {
+			out, err := (Codex{Worker: Worker{RequireCollector: strict}}).Run(t.Context(), job, attempt(i+1), "private")
 			_, frames := recorded(t, ".")
 			if (err != nil) != strict || strings.Contains(frames, `"text":"private"`) == strict || len(out.Batch.Evidence) > 0 || len(out.Batch.Events[0].Observation.Links) != 0 || strings.Contains(frames, `"experimentalRawEvents":true`) {
 				t.Fatal(err, frames, out)
@@ -175,7 +175,7 @@ func TestConcurrentAgents(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			out, err := run(t.Context(), job, fs.Step{Name: "work"}, "hello")
+			out, err := run(t.Context(), job, fs.Step{Name: "work", Attempt: i + 1}, "hello")
 			if err != nil || len(out.Batch.Evidence) != 2 || out.Batch.Evidence[0].InstallID != want {
 				t.Errorf("mixed up concurrent workers: %v %v", err, out.Batch)
 			}
@@ -192,7 +192,7 @@ func TestTerminalExitAndTimeout(t *testing.T) {
 		t.Fatal("accepted early exit")
 	}
 	put(t, "dialogue", "wait\n")
-	if _, err := (Codex{Worker: Worker{Timeout: 50 * time.Millisecond}}).Run(t.Context(), job, step, "hello"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := (Codex{Worker: Worker{Timeout: 50 * time.Millisecond}}).Run(t.Context(), job, attempt(2), "hello"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
 }
@@ -223,7 +223,7 @@ func TestDefaultConfigFolders(t *testing.T) {
 	out, err := (Claude{}).Run(t.Context(), job, step, "hello")
 	verifyClaim(t, out, err, "one")
 	put(t, "dialogue", codexDialogue(t, "trusted"))
-	out, err = (Codex{}).Run(t.Context(), job, step, "hello")
+	out, err = (Codex{}).Run(t.Context(), job, attempt(2), "hello")
 	verifyClaim(t, out, err, "two")
 }
 
@@ -237,7 +237,7 @@ func TestBrokenCollector(t *testing.T) {
 		t.Fatal("invalid install file", out, err)
 	}
 	put(t, "dialogue", strings.Replace(codexPlain, `"result":{"data":[{"hooks":[]}]}`, `"error":{"code":-32601}`, 1))
-	out, err = (Codex{}).Run(t.Context(), job, step, "hello")
+	out, err = (Codex{}).Run(t.Context(), job, attempt(2), "hello")
 	if err != nil || out.Text != "done" || len(out.Batch.Evidence) != 0 {
 		t.Fatal("hook lookup failure", out, err)
 	}

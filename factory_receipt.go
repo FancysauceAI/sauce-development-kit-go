@@ -32,6 +32,13 @@ func (q *factoryQueue) resolve(records []factoryRecord, result string) {
 
 // Caller holds q.mu. A slow receipt handler must not stall delivery or a worker.
 func (q *factoryQueue) notify(records []factoryRecord, result string) {
+	if result == "dropped" {
+		for _, record := range records {
+			if e := record.event; e != nil && e.Observation.Status != "running" {
+				q.forgetEnd(*e)
+			}
+		}
+	}
 	r := &q.receipts
 	if r.callback == nil {
 		return
