@@ -49,7 +49,16 @@ func openRollout(ctx context.Context, home, thread, path string) *rollout {
 			return nil
 		})
 	} else if filepath.IsAbs(path) {
-		path, err = filepath.Rel(home, path)
+		relative, relErr := filepath.Rel(home, path)
+		// The server can return the physical spelling of a linked home.
+		if relErr != nil || !filepath.IsLocal(relative) {
+			physical, e := filepath.EvalSymlinks(home)
+			if e != nil {
+				return nil
+			}
+			relative, relErr = filepath.Rel(physical, path)
+		}
+		path, err = relative, relErr
 	}
 	if err != nil || !filepath.IsLocal(path) {
 		return nil
@@ -73,20 +82,26 @@ func openRollout(ctx context.Context, home, thread, path string) *rollout {
 type rolloutRecord struct {
 	Type    string
 	Payload struct {
-		Thread   string `json:"thread_id"`
-		Turn     string `json:"turn_id"`
-		Response string `json:"response_id"`
-		Usage    struct {
-			Input  *int64 `json:"input_tokens"`
-			Output *int64 `json:"output_tokens"`
-			Read   *int64 `json:"cached_input_tokens"`
-			Write  int64  `json:"cache_write_input_tokens"`
-			Total  int64  `json:"total_tokens"`
-		}
-		ThreadUsage struct {
-			Total int64 `json:"total_tokens"`
-		} `json:"thread_token_usage"`
+		Thread      string `json:"thread_id"`
+		Turn        string `json:"turn_id"`
+		Response    string `json:"response_id"`
+		Usage       json.RawMessage
+		ThreadUsage json.RawMessage `json:"thread_token_usage"`
 	}
+}
+
+type rolloutCounters struct {
+	Input  *int64 `json:"input_tokens"`
+	Output *int64 `json:"output_tokens"`
+	Read   *int64 `json:"cached_input_tokens"`
+	Write  *int64 `json:"cache_write_input_tokens"`
+	Total  int64  `json:"total_tokens"`
+}
+
+func (c rolloutCounters) agrees(total tokenUsage) bool {
+	return c.Total == total.TotalTokens && (c.Input == nil || *c.Input == total.InputTokens) &&
+		(c.Output == nil || *c.Output == total.OutputTokens) && (c.Read == nil || *c.Read == total.CachedInputTokens) &&
+		(c.Write == nil || *c.Write == total.CacheWriteInputTokens)
 }
 
 func (r *rollout) requests(thread string) []sdk.Request {
@@ -114,12 +129,20 @@ func (r *rollout) requests(thread string) []sdk.Request {
 		seen[p.Response] = true
 		n := len(responses.native)
 		responses.native = append(responses.native, sdk.Request{TurnID: r.turn, ResponseID: p.Response})
-		u := p.Usage
-		if u.Input == nil || u.Output == nil || u.Read == nil || n >= len(responses.checkpoints) || p.ThreadUsage.Total != responses.checkpoints[n].total.TotalTokens {
+		// Decode counts separately. A malformed count disqualifies the
+		// UUID, but the request still has a native response identity.
+		var u, total rolloutCounters
+		if n >= len(responses.checkpoints) || json.Unmarshal(p.Usage, &u) != nil ||
+			json.Unmarshal(p.ThreadUsage, &total) != nil || !total.agrees(responses.checkpoints[n].total) ||
+			u.Input == nil || u.Output == nil || u.Read == nil {
 			responses.invalid = true
 			continue
 		}
-		responses.usage = append(responses.usage, tokenUsage{InputTokens: *u.Input, OutputTokens: *u.Output, CachedInputTokens: *u.Read, CacheWriteInputTokens: u.Write, TotalTokens: u.Total})
+		usage := tokenUsage{InputTokens: *u.Input, OutputTokens: *u.Output, CachedInputTokens: *u.Read, TotalTokens: u.Total}
+		if u.Write != nil {
+			usage.CacheWriteInputTokens = *u.Write
+		}
+		responses.usage = append(responses.usage, usage)
 	}
 	if scan.Err() != nil {
 		return nil

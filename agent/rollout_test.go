@@ -23,7 +23,7 @@ func TestResumeRolloutEvidence(t *testing.T) {
 `
 	const update = `{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn","tokenUsage":{"last":{"inputTokens":17271,"cachedInputTokens":16512,"outputTokens":6,"totalTokens":17277},"total":{"inputTokens":33810,"cachedInputTokens":16512,"outputTokens":22,"totalTokens":33832}}}}
 `
-	for _, mode := range []string{"path", "fallback", "wrong total", "wrong last", "no records", "outside", "symlink", "oversize"} {
+	for _, mode := range []string{"path", "fallback", "wrong total", "wrong last", "wrong cumulative", "malformed counts", "no records", "outside", "symlink", "oversize"} {
 		t.Run(mode, func(t *testing.T) {
 			home := t.TempDir()
 			const name = "fancysauce-savings-test"
@@ -49,6 +49,10 @@ func TestResumeRolloutEvidence(t *testing.T) {
 			frames := strings.NewReplacer("read\n", "", "collect\n", "").Replace(prefix + update + codexDone)
 			data := record
 			switch mode {
+			case "wrong cumulative":
+				data = strings.Replace(data, "33810", "33809", 1)
+			case "malformed counts":
+				data = strings.Replace(data, "17271", `"bad"`, 1)
 			case "wrong total":
 				data = strings.Replace(data, "33832", "33833", 1)
 			case "wrong last":
