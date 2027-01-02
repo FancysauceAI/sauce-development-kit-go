@@ -46,7 +46,8 @@ type hook struct {
 
 type codexReply struct {
 	Config *struct {
-		Servers map[string]json.RawMessage `json:"mcp_servers"`
+		Servers   map[string]json.RawMessage `json:"mcp_servers"`
+		Workspace json.RawMessage            `json:"sandbox_workspace_write"`
 	}
 	Model, ModelProvider string
 	Thread               struct{ ID, Path string }

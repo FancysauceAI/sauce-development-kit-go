@@ -62,6 +62,12 @@ applies on resume. In Codex CLI 0.169.0 this preserved `AGENTS.md` without
 granting new trust. Already trusted projects can still load project settings.
 Use a separate Codex home and OS isolation for untrusted workspaces.
 
+With this option, set `Sandbox` explicitly if `Config` contains `sandbox_mode`.
+For `workspace-write`, the SDK reads the effective `sandbox_workspace_write`
+settings from Codex and forwards the writable roots, network access and both
+temporary directory exclusions. If Codex omits the table or any field, the
+SDK returns an error before sending the prompt.
+
 ## Structured turns
 
 ```go
