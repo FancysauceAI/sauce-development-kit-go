@@ -1,5 +1,5 @@
 // Package agent runs one Claude Code or Codex turn with an optional
-// FancyTab collector. It never installs plugins or grants trust.
+// FancyTab collector. It never installs plugins or grants hook trust.
 // The job client handles factory delivery.
 package agent
 

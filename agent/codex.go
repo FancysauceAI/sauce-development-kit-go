@@ -19,6 +19,9 @@ import (
 type Codex struct {
 	Worker
 	CodexHome, Sandbox string
+	// AvoidProjectTrust starts or resumes the thread read-only and applies
+	// Sandbox at turn start. It does not revoke existing project trust.
+	AvoidProjectTrust bool
 	// ServiceTier applies only to the new turn.
 	ServiceTier string
 	// Config supplies Codex -c overrides as TOML values. SDK settings take precedence.
@@ -45,6 +48,19 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 	if err != nil {
 		return result, err
 	}
+	threadSandbox, turnPolicy := a.Sandbox, ""
+	if a.AvoidProjectTrust {
+		threadSandbox = "read-only"
+		switch a.Sandbox {
+		case "", "read-only":
+		case "danger-full-access":
+			turnPolicy = "dangerFullAccess"
+		case "workspace-write":
+			turnPolicy = "workspaceWrite"
+		default:
+			return result, errors.New("agent: unsupported Codex sandbox for read-only thread startup")
+		}
+	}
 	collector := codexCollector{job: job, home: home, plugin: a.PluginID, managed: a.ManagedHook, requireStop: !w.Ephemeral}
 	if collecting(job) && (a.PluginID != "" || a.ManagedHook != "") && !collector.valid() {
 		return result, errors.New("agent: expected a collector plugin ID or an absolute managed hook path")
@@ -66,7 +82,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 				return ids, errors.New("agent: invalid Codex config key")
 			}
 			if key == "analytics.enabled" || key == "check_for_update_on_startup" ||
-				(key == "model" && w.Model != "") || (key == "sandbox_mode" && a.Sandbox != "") ||
+				(key == "model" && w.Model != "") || (key == "sandbox_mode" && threadSandbox != "") ||
 				(key == "openai_base_url" && w.BaseURL != "") ||
 				(w.APIKey != "" && (key == "model_provider" || key == "model_providers.factory")) ||
 				(w.MCPServers != nil && (key == "mcp_servers" || strings.HasPrefix(key, "mcp_servers."))) {
@@ -86,7 +102,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 		} else if w.BaseURL != "" {
 			args = append(args, "-c", "openai_base_url="+strconv.Quote(w.BaseURL))
 		}
-		srv := server{sandbox: a.Sandbox, tier: a.ServiceTier, schema: schema}
+		srv := server{sandbox: threadSandbox, turnPolicy: turnPolicy, tier: a.ServiceTier, schema: schema}
 		srv.proof = sessionProof{data: w.CollectorData, launch: launch}
 		if collecting(job) && w.Resume != "" {
 			release, err := srv.proof.beginResume(home, w.Resume)
@@ -215,6 +231,9 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	}
 	input := []any{map[string]any{"type": "text", "text": prompt, "text_elements": []any{}}}
 	turnParams := map[string]any{"threadId": thread, "input": input}
+	if s.turnPolicy != "" {
+		turnParams["sandboxPolicy"] = map[string]string{"type": s.turnPolicy}
+	}
 	if s.schema != nil {
 		turnParams["outputSchema"] = w.OutputSchema
 	}

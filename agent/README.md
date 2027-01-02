@@ -43,6 +43,7 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Claude.MaxTurns` | Set Claude's turn limit. Zero leaves it to the CLI. |
 | `Codex.CodexHome` | Override `CODEX_HOME`, normally `~/.codex`. |
 | `Codex.Sandbox` | Set the thread sandbox, for example `"read-only"` or `"workspace-write"`. |
+| `Codex.AvoidProjectTrust` | Start or resume the thread read-only, then apply `Sandbox` on the turn. Defaults to false. See [project trust](#codex-project-trust). |
 | `Codex.ServiceTier` | Override the service tier only for this turn. |
 | `Codex.Config` | Pass TOML values as `-c key=value` in sorted key order. SDK settings win on duplicate keys. |
 | `Codex.PluginID` | Require a particular collector plugin ID including its marketplace suffix for attribution. |
@@ -50,6 +51,16 @@ Set shared fields in the embedded `agent.Worker`. A CLI config directory from th
 | `Codex.DisableRawEvents` | Keep session attribution and skip raw provider response IDs. |
 
 Codex runs one app-server turn. Use `Config` for features such as the shell, web search, apps or individual plugins. These keys belong to [Codex](https://developers.openai.com/codex/config-reference/) and can change with its version. Claude receives MCP servers over stdin during initialization. Nonempty overrides require Claude Code 2.1.326 or later. Keep secrets out of command-line options.
+
+## Codex project trust
+
+A writable `thread/start` can cause Codex to trust a project and load its
+`.codex/config.toml`. Set `AvoidProjectTrust: true` to start the thread
+read-only and request `workspace-write` or `danger-full-access` only on
+`turn/start`. An empty `Sandbox` keeps the turn read-only. The same option
+applies on resume. In Codex CLI 0.169.0 this preserved `AGENTS.md` without
+granting new trust. Already trusted projects can still load project settings.
+Use a separate Codex home and OS isolation for untrusted workspaces.
 
 ## Structured turns
 
@@ -118,7 +129,7 @@ collector data accessible at the same paths.
 
 ## Isolated workers
 
-Use a private home, a clean working directory, a trusted executable search path and explicit config directories. Provision the collector and review its trust separately if you need attribution. The SDK never installs plugins or grants trust.
+Use a private home, a clean working directory, a trusted executable search path and explicit config directories. Provision the collector and review its trust separately if you need attribution. The SDK never installs plugins or grants hook trust.
 
 ```go
 worker := agent.Worker{

@@ -40,10 +40,11 @@ type server struct {
 	native  json.RawMessage
 	retryAt time.Time
 	stream
-	sequence int
-	early    []frame
-	buffered int
-	sandbox  string
+	sequence   int
+	early      []frame
+	buffered   int
+	sandbox    string
+	turnPolicy string
 }
 
 func (s *server) request(method string, params any) (*codexReply, error) {
