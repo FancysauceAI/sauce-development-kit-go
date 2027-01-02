@@ -261,3 +261,71 @@ func TestDefaultTimeout(t *testing.T) {
 		t.Fatal("worker shortened caller deadline")
 	}
 }
+
+func TestCodexSessionFlagsCollector(t *testing.T) {
+	const command = `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent codex`
+	const guard = `[ -x "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" ] || exit 0; exec `
+	for _, mode := range []string{"alone", "unguarded", "managed", "plugin", "modified", "modified stop", "other command", "no session", "wrong order"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			if mode != "no session" {
+				markSession(t, home, "fancysauce-savings-test", "thread")
+			}
+			cmd := guard + command
+			if mode == "unguarded" {
+				cmd = command
+			}
+			if mode == "other command" {
+				cmd += " --extra"
+			}
+			trust := "trusted"
+			if mode == "modified" {
+				trust = "modified"
+			}
+			var hooks []string
+			var completed string
+			for i, event := range []string{"sessionStart", "userPromptSubmit", "stop"} {
+				if mode == "modified stop" && event == "stop" {
+					trust = "modified"
+				}
+				if mode == "managed" {
+					hooks = append(hooks, fmt.Sprintf(`{"eventName":%q,"source":"system","sourcePath":"/etc/codex/hooks","isManaged":true,"trustStatus":"managed","enabled":true,"handlerType":"command","command":"/etc/codex/hooks/fancysauce.sh %s"}`, event, strings.ToUpper(event[:1])+event[1:]))
+				}
+				if mode == "plugin" {
+					hooks = append(hooks, fmt.Sprintf(`{"eventName":%q,"source":"plugin","sourcePath":"/plugin/hooks.json","pluginId":"fancysauce-savings@test","trustStatus":"trusted","enabled":true,"handlerType":"command","command":%q}`, event, command))
+				}
+				matcher := "null"
+				if i == 0 {
+					matcher = `""`
+				}
+				h := fmt.Sprintf(`{"eventName":%q,"source":"sessionFlags","sourcePath":"/<session-flags>/config.toml","pluginId":null,"isManaged":false,"trustStatus":%q,"enabled":true,"async":false,"handlerType":"command","matcher":%s,"command":%q,"displayOrder":%d}`, event, trust, matcher, cmd, i+1)
+				hooks = append(hooks, h)
+				order := i + 1
+				if mode == "wrong order" {
+					order++
+				}
+				completed += fmt.Sprintf(`{"method":"hook/completed","params":{"threadId":"thread","turnId":"turn","run":{"eventName":%q,"source":"sessionFlags","sourcePath":"/<session-flags>/config.toml","status":"completed","executionMode":"sync","displayOrder":%d}}}
+`, event, order)
+			}
+			hooks = append(hooks, fmt.Sprintf(`{"eventName":"sessionStart","source":"user","trustStatus":"modified","enabled":true,"handlerType":"command","command":%q}`, cmd))
+			frames := strings.ReplaceAll(codexPlain, `"hooks":[]`, `"hooks":[`+strings.Join(hooks, ",")+`]`)
+			frames = strings.Replace(frames, codexDone, completed+`{"method":"rawResponse/completed","params":{"threadId":"thread","turnId":"turn","responseId":"response"}}
+`+codexDone, 1)
+			a := Codex{CodexHome: home, Worker: Worker{RequireCollector: true, Start: func(context.Context, Command) (Process, error) {
+				return frameProcess(strings.ReplaceAll(frames, "read\n", "")), nil
+			}}}
+			out, err := a.Run(t.Context(), testJob(t, "", nil), step, "hello")
+			switch mode {
+			case "modified", "modified stop", "other command", "no session", "wrong order":
+				if err == nil || len(out.Batch.Evidence) != 0 {
+					t.Fatal("accepted unverified session hooks")
+				}
+			default:
+				verifyClaim(t, out, err, "install")
+				if out.InstallID != "install" {
+					t.Fatal("missing collector installation")
+				}
+			}
+		})
+	}
+}

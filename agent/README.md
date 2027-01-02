@@ -143,6 +143,8 @@ Use a trusted, immutable Claude collector bundle. The SDK checks the Go launcher
 
 ## Collection and delivery
 
+Trusted Codex collector hooks pinned through `Codex.Config` for this launch take precedence over plugin and managed hooks and still require session-folder proof.
+
 Before sending the prompt, strict mode checks Claude's loaded collector or Codex's trusted directory and thread hooks. Only after session startup can the SDK verify that exactly one collector data folder contains `state/sessions/<session id>`. It reads that folder's `install.json` and checks again at turn end if needed. Strict mode returns an error if proof is missing or ambiguous, even when the prompt has already been sent. `Deployment.InstallID` overrides the ID only. It cannot establish session ownership or grant hook trust.
 
 On resume the SDK snapshots file metadata under the session folder before

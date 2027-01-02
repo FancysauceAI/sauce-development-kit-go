@@ -15,7 +15,11 @@ var pluginID = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview|-stagin
 var managedName = regexp.MustCompile(`^fancysauce(-nightly|-preview|-staging)?\.sh$`)
 var managedPath = regexp.MustCompile(`^/[a-zA-Z0-9_./+-]+$`)
 
+const codexLauncher = `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent codex`
+const codexLauncherGuard = `[ -x "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" ] || exit 0; exec `
+
 type codexCollector struct {
+	sessionFlags    bool
 	plugin, managed string
 	requireStop     bool
 	home            string
@@ -23,6 +27,9 @@ type codexCollector struct {
 }
 
 func (c codexCollector) valid() bool {
+	if c.sessionFlags {
+		return c.plugin == "" && c.managed == ""
+	}
 	if c.managed == "" {
 		return pluginID.MatchString(c.plugin)
 	}
@@ -51,6 +58,9 @@ type codexReply struct {
 }
 
 func (c codexCollector) matches(h hook) bool {
+	if c.sessionFlags {
+		return h.Source == "sessionFlags" && h.TrustStatus == "trusted" && h.PluginID == "" && !h.IsManaged
+	}
 	if c.managed != "" {
 		switch h.Source {
 		case "system", "mdm", "cloudRequirements", "cloudManagedConfig", "legacyManagedConfigFile", "legacyManagedConfigMdm":
@@ -62,6 +72,9 @@ func (c codexCollector) matches(h hook) bool {
 }
 
 func (c codexCollector) command(h hook) bool {
+	if c.sessionFlags {
+		return strings.TrimPrefix(h.Command, codexLauncherGuard) == codexLauncher
+	}
 	if c.managed != "" {
 		event := strings.ToUpper(h.EventName[:1]) + h.EventName[1:]
 		return h.Command == c.managed+" "+event
@@ -70,7 +83,7 @@ func (c codexCollector) command(h hook) bool {
 	if h.Command == `node "`+filepath.Join(root, "dist/agents/codex/collect.mjs")+`"` {
 		return true
 	}
-	return h.Command == `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent codex` ||
+	return h.Command == codexLauncher ||
 		h.Command == `bash "`+filepath.Join(root, goLauncher)+`" collect --agent codex`
 }
 
@@ -78,7 +91,16 @@ func (r codexReply) required(collector codexCollector) (map[string]hook, error) 
 	if len(r.Data) != 1 {
 		return nil, errors.New("agent: cannot verify Codex hooks")
 	}
-	if collector.plugin == "" && collector.managed == "" {
+	// Prefer a trusted collector pinned for this launch, independent of
+	// list order. Verify the complete set from that source alone below.
+	flags := codexCollector{sessionFlags: true, requireStop: collector.requireStop}
+	for _, h := range r.Data[0].Hooks {
+		if h.EventName == "sessionStart" && h.Enabled && flags.matches(h) && flags.command(h) {
+			collector = flags
+			break
+		}
+	}
+	if !collector.sessionFlags && collector.plugin == "" && collector.managed == "" {
 		for _, h := range r.Data[0].Hooks {
 			if !h.Enabled {
 				continue
@@ -107,7 +129,11 @@ func (r codexReply) required(collector codexCollector) (map[string]hook, error) 
 		if h.EventName != "sessionStart" && h.EventName != "userPromptSubmit" && !(collector.requireStop && h.EventName == "stop") {
 			continue
 		}
-		if collector.managed != "" {
+		if collector.sessionFlags {
+			if h.Source != "sessionFlags" || !collector.command(h) {
+				continue
+			}
+		} else if collector.managed != "" {
 			if !strings.HasPrefix(h.Command, collector.managed+" ") {
 				continue
 			}
