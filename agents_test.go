@@ -185,3 +185,40 @@ func TestCodexEventUUID(t *testing.T) {
 		t.Fatal("accepted Codex evidence for Claude", err)
 	}
 }
+
+func TestCollectorWarningCanFlushStep(t *testing.T) {
+	stored := make(chan struct{}, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stored <- struct{}{}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	var sdk *fs.Client
+	warned := false
+	warn := func(string) {
+		warned = true
+		if err := sdk.ForceFlush(t.Context()); err != nil {
+			t.Error(err)
+		}
+		select {
+		case <-stored:
+		default:
+			t.Error("collector warning preceded step delivery after flush")
+		}
+	}
+	sdk, err := fs.Init(fs.Config{APIKey: "fs_test", Name: "scheduler", Endpoint: receiver.URL, Warn: warn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdk.Shutdown(t.Context())
+	f, err := sdk.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
+		return fs.Result{}, nil
+	})
+	if err != nil || !warned {
+		t.Fatal("expected collector warning", err)
+	}
+}
