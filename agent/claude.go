@@ -163,7 +163,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 			defer release()
 		}
 		var turnErr error
-		turnErr, cleanup = w.executeTurn(ctx, "claude", args, env, func(s stream) error { return state.turn(s, prompt, &out, &ids) })
+		turnErr, cleanup = w.executeTurn(ctx, "claude", args, env, launch.Started, func(s stream) error { return state.turn(s, prompt, &out, &ids) })
 		out.InstallID, out.Requests = ids.InstallID, ids.Requests
 		return ids, turnErr
 	})

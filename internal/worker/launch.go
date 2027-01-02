@@ -1,11 +1,15 @@
 // Package worker connects the CLI adapters to the factory for one invocation.
 package worker
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type key struct{}
 
 type Launch struct {
+	Started   func(time.Time)
 	Ambiguous []string
 }
 

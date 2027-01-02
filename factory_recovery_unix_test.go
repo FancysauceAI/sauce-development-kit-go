@@ -32,7 +32,11 @@ type stepChild struct {
 func startChild(t *testing.T, cfg fs.Config, mode string) stepChild {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOutboxChild$")
+	target := "TestOutboxChild"
+	if strings.HasPrefix(mode, "launcher-") {
+		target = "TestLauncherChild"
+	}
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+target+"$")
 	cmd.Env = append(os.Environ(), "FACTORY_CHILD_MODE="+mode, "FACTORY_TEST_URL="+cfg.Endpoint, "FACTORY_TEST_DIR="+cfg.FactoryOutbox)
 	input, err := cmd.StdinPipe()
 	if err != nil {

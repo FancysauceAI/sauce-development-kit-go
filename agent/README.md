@@ -160,6 +160,6 @@ A missing, ambiguous or unverified collector triggers one warning per CLI per cl
 
 Pass a context from `signal.NotifyContext` to `Run` so Ctrl-C cancels the CLI, which runs in a separate Unix process group.
 
-The SDK queues a running event before starting the CLI, then reports verified identities and the final outcome. The returned batch includes every record, even on failure or cancellation. Use `ForceFlush(ctx)` at delivery boundaries and `Shutdown(ctx)` with a fresh deadline on exit. See [delivery and recovery](../README.md#delivery-and-recovery) for durable storage and retries.
+When the launcher returns a process, the SDK records its start before sending any protocol frames. Claude plugin discovery does not start the step. If startup fails or is cancelled, the SDK queues the start and end together. A crash inside the launcher leaves no open step. The returned batch includes every record, even on failure or cancellation. Use `ForceFlush(ctx)` at delivery boundaries and `Shutdown(ctx)` with a fresh deadline on exit. See [delivery and recovery](../README.md#delivery-and-recovery) for durable storage and retries.
 
 When [another adapter owns attribution](../README.md#run-agents-without-sdk-factory-attribution), `DisableFactoryAttribution` skips collector staging, verification, raw response subscriptions and factory reporting. Independently configured CLI hooks can still run.

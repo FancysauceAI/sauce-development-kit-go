@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 )
 
 type progressKey struct{}
@@ -17,7 +18,7 @@ func ReportProgress(ctx context.Context, update Result) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.done {
+	if !p.done && !p.start.Observation.StartedAt.IsZero() {
 		p.record(update, nil)
 	}
 }
@@ -32,6 +33,15 @@ type stepProgress struct {
 	seen    map[string]bool
 	batch   Batch
 	done    bool
+}
+
+func (p *stepProgress) started(at time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.done && p.start.Observation.StartedAt.IsZero() {
+		p.start.Observation.StartedAt = at
+		p.queue(Batch{Events: []Event{p.start}}, false, nil)
+	}
 }
 
 func (p *stepProgress) event(kind string, obs Observation) Event {
@@ -52,6 +62,12 @@ func (p *stepProgress) record(r Result, final *Observation) error {
 		var err error
 		if _, saved, err = q.rememberEnd(end); err != nil {
 			return err
+		}
+		if p.start.Observation.StartedAt.IsZero() {
+			// Startup failed or was cancelled. Publish the pair together
+			// without creating an open step for a process that never ran.
+			p.start.Observation.StartedAt = final.StartedAt
+			delta.Events = append(delta.Events, p.start)
 		}
 		delta.Events = append(delta.Events, end)
 	}

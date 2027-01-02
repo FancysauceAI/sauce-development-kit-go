@@ -88,7 +88,7 @@ func localStopError(err error, exited <-chan struct{}) error {
 }
 
 func (w Worker) execute(ctx context.Context, binary string, args, env []string, run func(stream) error) error {
-	turn, cleanup := w.executeTurn(ctx, binary, args, env, run)
+	turn, cleanup := w.executeTurn(ctx, binary, args, env, nil, run)
 	return withCleanup(turn, cleanup)
 }
 
@@ -101,7 +101,7 @@ func withCleanup(turn, cleanup error) error {
 
 // Finish cleanup before returning, but let the factory record the turn's
 // outcome independently of a sandbox teardown failure.
-func (w Worker) executeTurn(ctx context.Context, binary string, args, env []string, run func(stream) error) (error, error) {
+func (w Worker) executeTurn(ctx context.Context, binary string, args, env []string, started func(time.Time), run func(stream) error) (error, error) {
 	if err := ctx.Err(); err != nil {
 		return err, nil
 	}
@@ -121,6 +121,7 @@ func (w Worker) executeTurn(ctx context.Context, binary string, args, env []stri
 		}
 		return turnError(fmt.Errorf("agent: start worker: %w", err), ProcessExit), nil
 	}
+	startedAt := time.Now().UTC()
 	if proc.Stdin == nil || proc.Stdout == nil || proc.Stop == nil || proc.Wait == nil {
 		if proc.Stdin != nil {
 			proc.Stdin.Close()
@@ -160,6 +161,9 @@ func (w Worker) executeTurn(ctx context.Context, binary string, args, env []stri
 			closePipes()
 		}
 	}()
+	if started != nil {
+		started(startedAt)
+	}
 	lines := bufio.NewScanner(proc.Stdout)
 	lines.Buffer(make([]byte, 64<<10), maxFrame)
 	input := &protocolInput{writer: proc.Stdin, closeOutput: closeOutput}

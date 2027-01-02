@@ -96,7 +96,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 			defer release()
 		}
 		var turnErr error
-		turnErr, cleanup = w.executeTurn(ctx, "codex", args, env, func(s stream) error {
+		turnErr, cleanup = w.executeTurn(ctx, "codex", args, env, launch.Started, func(s stream) error {
 			srv.stream = s
 			return srv.turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
 		})

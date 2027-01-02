@@ -199,7 +199,14 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		return Batch{}, err
 	}
 	defer q.unregister(id)
-	p.queue(start, false, nil)
+	if adapter == nil {
+		p.queue(start, false, nil)
+	} else {
+		// Reserve the attempt now, but leave no open record until the
+		// launcher hands the adapter a process.
+		p.start.Observation.StartedAt = time.Time{}
+		adapter.Started = p.started
+	}
 	p.mu.Unlock()
 	result, err := invoke(context.WithValue(ctx, progressKey{}, p), env)
 	obs.EndedAt = time.Now().UTC()
@@ -214,6 +221,9 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	p.mu.Lock()
 	if !p.done {
 		p.done = true
+		if !p.start.Observation.StartedAt.IsZero() {
+			obs.StartedAt = p.start.Observation.StartedAt
+		}
 		if recordErr := p.record(result, &obs); recordErr != nil && recordErr != ErrObservationConflict {
 			err = errors.Join(err, recordErr)
 		}
