@@ -1,6 +1,9 @@
 package fancysauce
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // FactoryReceipt reports one automatic delivery outcome. RecordType is "event"
 // or "evidence". Result is "accepted", "dropped" or "waiting" at shutdown.
@@ -11,7 +14,9 @@ type FactoryReceipt struct {
 type factoryReceipts struct {
 	callback func(FactoryReceipt)
 	pending  []FactoryReceipt
-	running  bool
+	workers  int
+	idle     chan struct{}
+	until    time.Time
 }
 
 // The sender marks records under the same lock used to snapshot unresolved
@@ -37,10 +42,19 @@ func (q *factoryQueue) notify(records []factoryRecord, result string) {
 			r.pending = append(r.pending, FactoryReceipt{id.JobID, id.EventKey, id.RecordType, result})
 		}
 	}
-	if !q.stopped && !r.running && len(r.pending) > 0 {
-		r.running = true
-		go q.drainReceipts(false)
+	if !q.stopped && r.workers == 0 && len(r.pending) > 0 {
+		q.startReceipts(false)
 	}
+}
+
+// Count the worker until its last callback returns, even when pending is empty.
+func (q *factoryQueue) startReceipts(shutdown bool) {
+	r := &q.receipts
+	if r.workers == 0 {
+		r.idle = make(chan struct{})
+	}
+	r.workers++
+	go q.drainReceipts(shutdown)
 }
 
 // Shutdown takes over any callbacks that have not yet started. A callback
@@ -56,37 +70,36 @@ func (q *factoryQueue) drainReceipts(shutdown bool) {
 		r.callback(item)
 		q.mu.Lock()
 	}
-	if !shutdown {
-		r.running = false
+	r.workers--
+	if r.workers == 0 {
+		close(r.idle)
 	}
 	q.mu.Unlock()
 }
 
-// A callback already running can outlive the deadline. Discard any callbacks
-// that have not started, so they cannot run after Shutdown returns.
+// Share one grace period across concurrent and reentrant Shutdown calls.
+// Delivery may have used all of ctx before queuing the waiting receipts.
 func (q *factoryQueue) finishReceipts(ctx context.Context) error {
 	q.mu.Lock()
-	if len(q.receipts.pending) == 0 {
+	r := &q.receipts
+	if r.workers == 0 && len(r.pending) == 0 {
 		q.mu.Unlock()
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		q.receipts.pending = nil
-		q.mu.Unlock()
-		return err
+	if r.until.IsZero() {
+		r.until = time.Now().Add(100 * time.Millisecond)
+		if len(r.pending) > 0 {
+			q.startReceipts(true)
+		}
 	}
+	idle, until := r.idle, r.until
 	q.mu.Unlock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		q.drainReceipts(true)
-	}()
 	select {
-	case <-done:
+	case <-idle:
 		return nil
-	case <-ctx.Done():
+	case <-time.After(time.Until(until)):
 		q.mu.Lock()
-		q.receipts.pending = nil
+		r.pending = nil
 		q.mu.Unlock()
 		return ctx.Err()
 	}
