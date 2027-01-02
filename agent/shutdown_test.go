@@ -37,7 +37,7 @@ func TestFailedStopReleasesResume(t *testing.T) {
 		if !errors.Is(err, context.Canceled) || !errors.Is(err, stopErr) || !strings.Contains(err.Error(), "still be running") {
 			t.Fatal("missing cancellation or cleanup failure", err)
 		}
-	case <-time.After(2500 * time.Millisecond):
+	case <-time.After(12 * time.Second):
 		t.Fatal("stuck waiting for failed stop")
 	}
 	a.Start = func(context.Context, Command) (Process, error) {
@@ -103,5 +103,44 @@ func TestDelayedStdoutAfterWait(t *testing.T) {
 	out, err := a.Run(t.Context(), fs.Job{}, fs.Step{}, "hello")
 	if err != nil || out.Text != "done" {
 		t.Fatal("lost relayed result", err)
+	}
+}
+
+func TestCleanupPreservesSuccessfulTurn(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			stopErr := errors.New("sandbox cleanup failed")
+			var stopped time.Time
+			w := Worker{Start: func(context.Context, Command) (Process, error) {
+				frames := claudePlain
+				if provider == "codex" {
+					frames = codexPlain
+				}
+				p := frameProcess(strings.ReplaceAll(frames, "read\n", ""))
+				p.Stop = func() error {
+					if provider == "claude" {
+						time.Sleep(1200 * time.Millisecond)
+					}
+					stopped = time.Now()
+					return stopErr
+				}
+				return p, nil
+			}}
+			job := testJob(t, "", nil)
+			var out Result
+			var err error
+			if provider == "claude" {
+				out, err = (Claude{Worker: w}).Run(t.Context(), job, step, "hello")
+			} else {
+				out, err = (Codex{Worker: w, CodexHome: t.TempDir()}).Run(t.Context(), job, step, "hello")
+			}
+			if !errors.Is(err, stopErr) || out.Text != "done" {
+				t.Fatal("lost cleanup error or turn", err)
+			}
+			end := out.Batch.Events[len(out.Batch.Events)-1].Observation
+			if end.Status != "completed" || end.EndedAt.Before(stopped) {
+				t.Fatal("cleanup changed or preceded turn outcome", end.Status)
+			}
+		})
 	}
 }

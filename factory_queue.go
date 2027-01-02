@@ -29,6 +29,9 @@ type factoryQueue struct {
 	endpoint, dir string
 	owner         *os.File
 	steps         int
+	scanTimer     *time.Timer
+	retryRemoval  []string
+	attempts      map[string]*stepProgress
 
 	mu                     sync.Mutex
 	pending, active        []*queuedRun
@@ -47,9 +50,6 @@ func (q *factoryQueue) init(c *Client, send requestFunc, endpoint, dir string) {
 	q.client, q.send, q.endpoint, q.dir = c, send, endpoint, dir
 	if dir != "" {
 		q.restore()
-		if len(q.pending) > 0 {
-			q.start()
-		}
 	}
 }
 
@@ -73,8 +73,15 @@ func (q *factoryQueue) enqueue(b Batch, progress bool, open string) {
 			q.fail(err)
 		}
 		if !q.retire(open) {
-			// Keep the final on disk until recovery can retire the open record.
-			return
+			if run.file != "" {
+				// Recovery will see the saved end before removing the open record.
+				return
+			}
+			// Both writes failed. Send from memory and retry removal before
+			// releasing the lock in case the filesystem becomes writable again.
+			q.mu.Lock()
+			q.retryRemoval = append(q.retryRemoval, open)
+			q.mu.Unlock()
 		}
 	}
 
@@ -103,15 +110,20 @@ func (q *factoryQueue) enqueue(b Batch, progress bool, open string) {
 		q.memory--
 		q.failure = errors.New("fancysauce: factory queue full, dropped oldest in-memory batch")
 	}
-	q.append(run)
-	q.signal()
-	if q.cancel == nil && q.paused == nil {
-		q.start()
-	}
+	q.queue(run)
 	err := q.failure
 	q.mu.Unlock()
 	if full {
 		q.warn(err.Error())
+	}
+}
+
+// Caller holds q.mu. Wake an idle sender for newly claimed batches too.
+func (q *factoryQueue) queue(run *queuedRun) {
+	q.append(run)
+	q.signal()
+	if q.cancel == nil && q.paused == nil {
+		q.start()
 	}
 }
 
@@ -265,6 +277,9 @@ func (q *factoryQueue) stop(ctx context.Context) error {
 	err := q.wait(ctx, q.boundary())
 	q.mu.Lock()
 	q.stopped = true
+	if q.scanTimer != nil {
+		q.scanTimer.Stop()
+	}
 	q.releaseOwner()
 	if q.receipts.callback != nil {
 		q.notify(q.records, "waiting")

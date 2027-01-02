@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -71,6 +72,22 @@ func TestOutboxChild(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				if strings.HasPrefix(mode, "watchdog") {
+					watch := step
+					if mode == "watchdog-no-launch" {
+						watch.LaunchID = ""
+					}
+					p := ctx.Value(progressKey{}).(*stepProgress)
+					obs := p.start.Observation
+					obs.Status, obs.EndedAt = "failed", time.Now().UTC()
+					if _, err := job.Observe(ctx, watch, obs); err != nil {
+						t.Fatal(err)
+					}
+					ReportProgress(ctx, Result{Requests: []Request{{TurnID: "turn", ResponseID: "response"}}})
+					if err := c.ForceFlush(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if mode == "stored" {
 					// Stop at the same save boundary used by enqueue, before it
 					// unlinks the open record. No timing or polling race.
@@ -92,5 +109,83 @@ func TestOutboxChild(t *testing.T) {
 	}
 	if err := c.Shutdown(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReleaseInheritedLock(t *testing.T) {
+	c, err := Init(Config{APIKey: "fs_test", Endpoint: "http://127.0.0.1", FactoryOutbox: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Shutdown(t.Context())
+	owner := c.factory.owner
+	if owner == nil {
+		t.Fatal("no owner")
+	}
+	// dup shares the open file description exactly as fork does. Keep
+	// it open across Shutdown to model the interval before exec.
+	fd, err := syscall.Dup(int(owner.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := os.WriteFile(owner.Name()+"/pending", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	next, err := lockOwner(owner.Name())
+	if err != nil || next == nil {
+		t.Fatal("inherited descriptor retained lock", err)
+	}
+	unlockOwner(next)
+}
+
+// ScanSoon advances just this client's first scan without changing the
+// interval of other tests or waiting for a production timer.
+func ScanSoon(c *Client) { c.factory.scanTimer.Reset(time.Millisecond) }
+
+func Rescan(c *Client) { c.factory.rescan() }
+
+func TestShutdownDuringScan(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	c, err := Init(Config{APIKey: "fs_test", Endpoint: "http://127.0.0.1", FactoryOutbox: t.TempDir(), Warn: func(msg string) {
+		if strings.Contains(msg, "invalid factory open") {
+			close(entered)
+			<-release
+		}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Shutdown(t.Context())
+	q := &c.factory
+	dir, err := os.MkdirTemp(q.dir, q.ownerPrefix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/open-broken.json", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); q.rescan() }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scan did not reach foreign record")
+	}
+	if err := c.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if lock, err := lockOwner(q.owner.Name()); lock != nil || err != nil {
+		t.Fatal("released owner during scan", err)
+	}
+	resume()
+	<-done
+	if _, err := os.Stat(q.owner.Name()); !os.IsNotExist(err) {
+		t.Fatal("did not release owner after scan", err)
 	}
 }

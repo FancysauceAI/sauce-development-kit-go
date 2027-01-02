@@ -102,6 +102,7 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 		}
 		args = append(args, "--plugin-dir", path)
 	}
+	var cleanup error
 	step.DeferLaunch = true
 	out.Batch, err = job.Claude(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		ctx, cancel := w.runContext(ctx)
@@ -159,11 +160,12 @@ func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string
 			defer release()
 			state.proof = proof
 		}
-		err := w.execute(ctx, "claude", args, env, func(s stream) error { return state.turn(s, prompt, &out, &ids) })
+		var turnErr error
+		turnErr, cleanup = w.executeTurn(ctx, "claude", args, env, func(s stream) error { return state.turn(s, prompt, &out, &ids) })
 		out.InstallID, out.Requests = ids.InstallID, ids.Requests
-		return ids, err
+		return ids, turnErr
 	})
-	return out, err
+	return out, withCleanup(err, cleanup)
 }
 
 type claudeSession struct {

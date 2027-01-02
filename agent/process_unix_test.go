@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -55,5 +56,18 @@ wait`
 	time.Sleep(650 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(dir, "changed")); !os.IsNotExist(err) {
 		t.Fatal("child survived worker failure", err)
+	}
+}
+
+func TestGroupPermissionAfterLeaderExit(t *testing.T) {
+	// macOS can return EPERM while the group contains only an unreaped
+	// zombie. Exercise the signal result on other Unix systems too.
+	exited := make(chan struct{})
+	time.AfterFunc(10*time.Millisecond, func() { close(exited) })
+	if err := localStopError(syscall.EPERM, exited); err != nil {
+		t.Error("reported an exited group as running", err)
+	}
+	if err := localStopError(syscall.EPERM, make(chan struct{})); !errors.Is(err, syscall.EPERM) {
+		t.Error("lost genuine permission error", err)
 	}
 }

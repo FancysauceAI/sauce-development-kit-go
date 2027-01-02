@@ -48,11 +48,7 @@ func (p *stepProgress) record(r Result, final *Observation) error {
 	if final != nil {
 		end := p.event("finish", p.linked(*final))
 		q := &p.job.factory.client.factory
-		if err := q.rememberEnd(end, false); err != nil {
-			// Another writer on this client already ended this attempt.
-			if err == ErrObservationConflict {
-				q.retire(p.open)
-			}
+		if _, err := q.rememberEnd(end); err != nil {
 			return err
 		}
 		delta.Events = append(delta.Events, end)

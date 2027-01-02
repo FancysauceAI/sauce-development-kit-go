@@ -60,15 +60,25 @@ func (j Job) Observe(ctx context.Context, step Step, in Observation) (Batch, err
 		}
 		defer q.endStep()
 	}
+	var open string
 	if phase == "finish" {
-		if err := q.rememberEnd(event, false); err != nil {
+		p, err := q.rememberEnd(event)
+		if err != nil {
 			return Batch{}, err
+		}
+		if p != nil {
+			// Serialize with any in-flight progress write. Once the watchdog
+			// owns this end, neither progress nor the worker may reopen it.
+			p.mu.Lock()
+			p.done = true
+			open = p.open
+			p.mu.Unlock()
 		}
 	} else if _, err := json.Marshal(event); err != nil {
 		return Batch{}, err
 	}
 	batch := Batch{Events: []Event{event}}
-	q.enqueue(batch, false, "")
+	q.enqueue(batch, false, open)
 	return batch, nil
 }
 
@@ -81,34 +91,44 @@ func observationKey(scope Scope, obs Observation, phase string) string {
 const factoryEndLimit = 4096
 
 type factoryEnd struct {
-	id        string
-	digest    [sha256.Size]byte
-	recovered bool
+	id     string
+	digest [sha256.Size]byte
 }
 
-func (q *factoryQueue) ended(scope Scope, obs Observation) (ended, recovered bool) {
-	id := observationKey(scope, obs, "finish")
+// Register the agent under the same lock that elects the first end.
+// No file or callback work is done while holding the queue lock.
+func (q *factoryQueue) register(id string, p *stepProgress) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if entry := q.ends[id]; entry != nil {
-		return true, entry.Value.(factoryEnd).recovered
+	if q.ends[id] != nil || q.attempts[id] != nil {
+		return false
 	}
-	return false, false
+	if q.attempts == nil {
+		q.attempts = make(map[string]*stepProgress)
+	}
+	q.attempts[id] = p
+	return true
 }
 
-func (q *factoryQueue) rememberEnd(e Event, recovered bool) error {
+func (q *factoryQueue) unregister(id string) {
+	q.mu.Lock()
+	delete(q.attempts, id)
+	q.mu.Unlock()
+}
+
+func (q *factoryQueue) rememberEnd(e Event) (*stepProgress, error) {
 	data, err := json.Marshal(e.Observation)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	end := factoryEnd{observationKey(e.Scope, e.Observation, "finish"), sha256.Sum256(data), recovered}
+	end := factoryEnd{observationKey(e.Scope, e.Observation, "finish"), sha256.Sum256(data)}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if old := q.ends[end.id]; old != nil {
 		if old.Value.(factoryEnd).digest != end.digest {
-			return ErrObservationConflict
+			return nil, ErrObservationConflict
 		}
-		return nil
+		return nil, nil
 	}
 	if q.ends == nil {
 		q.ends = make(map[string]*list.Element)
@@ -118,7 +138,7 @@ func (q *factoryQueue) rememberEnd(e Event, recovered bool) error {
 		delete(q.ends, first.id)
 	}
 	q.ends[end.id] = q.endOrder.PushBack(end)
-	return nil
+	return q.attempts[end.id], nil
 }
 
 // Called with q.mu held. An old rejection must not clear a newer correction.

@@ -157,10 +157,6 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		return Batch{}, err
 	}
 	q := &j.factory.client.factory
-	ended, recovered := q.ended(j.factory.scope, obs)
-	if ended && !recovered {
-		return Batch{}, ErrObservationConflict
-	}
 	if q.owner != nil {
 		if !q.beginStep() {
 			return Batch{}, errClosed
@@ -183,11 +179,6 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		"FANCYSAUCE_FACTORY_RUN_ENV=SOUS_RUN_ID", "SOUS_RUN_ID=" + j.id,
 		"FANCYSAUCE_FACTORY_LAUNCH_ENV=SOUS_LAUNCH_ID", "SOUS_LAUNCH_ID=" + step.LaunchID,
 	}
-	if recovered {
-		q.warn("factory attempt was automatically cancelled, use a new attempt number to record a retry")
-		_, err := invoke(context.WithValue(ctx, progressKey{}, (*stepProgress)(nil)), env)
-		return Batch{}, err
-	}
 	obs.StartedAt, obs.Status = time.Now().UTC(), "running"
 	p := &stepProgress{job: j, launch: launch, seen: make(map[string]bool)}
 	p.start = p.event("start", obs)
@@ -196,7 +187,17 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		p.launch.InstallID = j.factory.installID
 		start.Evidence = []Evidence{p.launch}
 	}
+	id := observationKey(scope, obs, "finish")
+	p.mu.Lock()
+	if !q.register(id, p) {
+		p.mu.Unlock()
+		q.warn("factory attempt already reported, use a new attempt number to record a retry")
+		_, err := invoke(context.WithValue(ctx, progressKey{}, (*stepProgress)(nil)), env)
+		return Batch{}, err
+	}
+	defer q.unregister(id)
 	p.queue(start, false)
+	p.mu.Unlock()
 	result, err := invoke(context.WithValue(ctx, progressKey{}, p), env)
 	obs.EndedAt = time.Now().UTC()
 	switch {
@@ -208,12 +209,10 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		obs.Status = "completed"
 	}
 	p.mu.Lock()
-	p.done = true
-	if conflict := p.record(result, &obs); conflict != nil {
-		if err == nil {
-			err = conflict
-		} else {
-			err = errors.Join(err, conflict)
+	if !p.done {
+		p.done = true
+		if recordErr := p.record(result, &obs); recordErr != nil && recordErr != ErrObservationConflict {
+			err = errors.Join(err, recordErr)
 		}
 	}
 	batch := p.batch

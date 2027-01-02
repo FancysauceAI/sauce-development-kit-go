@@ -20,11 +20,13 @@ func TestAgentEndConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := job.Codex(t.Context(), step, func(context.Context, []string) (fs.Result, error) {
-		t.Fatal("started an already finished attempt")
+	called := false
+	again, err := job.Codex(t.Context(), step, func(context.Context, []string) (fs.Result, error) {
+		called = true
 		return fs.Result{}, nil
-	}); !errors.Is(err, fs.ErrObservationConflict) {
-		t.Fatal("second agent overwrote agent end", err)
+	})
+	if err != nil || !called || len(again.Events)+len(again.Evidence) != 0 {
+		t.Fatal("repeat blocked work or sent another end", err)
 	}
 	obs := b.Events[1].Observation
 	obs.Status = "failed"
@@ -35,7 +37,7 @@ func TestAgentEndConflict(t *testing.T) {
 	if _, err := job.Observe(t.Context(), step, obs); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := job.Codex(t.Context(), step, run); !errors.Is(err, fs.ErrObservationConflict) {
+	if b, err := job.Codex(t.Context(), step, run); err != nil || len(b.Events) != 0 {
 		t.Error("agent overwrote observation", err)
 	}
 }
@@ -153,7 +155,7 @@ func TestObservedEndDuringAgentRun(t *testing.T) {
 		}
 		return fs.Result{}, nil
 	})
-	if !errors.Is(err, fs.ErrObservationConflict) || len(b.Events) != 1 || b.Events[0].Observation.Status != "running" {
+	if err != nil || len(b.Events) != 1 || b.Events[0].Observation.Status != "running" {
 		t.Fatal("queued a conflicting agent end", err)
 	}
 }

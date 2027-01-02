@@ -173,8 +173,10 @@ a restart. You can send the end alone, including `Role: "agent"` for a crashed
 worker. Terminal statuses are `completed`, `succeeded`, `failed`, `cancelled`
 and `skipped`. The job and step supply identities and handoff links. Replaying
 the same input produces identical records. Each client remembers the latest
-4,096 finished attempts across agent runs and observations. A different end for a remembered attempt returns
-`ErrObservationConflict`. Increment `Step.Attempt` for another run. A
+4,096 finished attempts across agent runs and observations. Only `Observe`
+returns `ErrObservationConflict` for a different end. When a watchdog ends an
+active agent attempt on the same client, the SDK saves that end and stops
+reporting the attempt, even if the agent continues to run. A
 rejected end leaves the cache so you can send a correction.
 
 For crash recovery, save the agent's launch ID and supply it in
@@ -200,7 +202,7 @@ defer func() {
 
 The sender joins small batches and limits each request to 250 records and 512 KiB. It retries network errors, HTTP 429 and 5xx with exponential backoff. A `Retry-After` value in seconds can extend the delay. A canceled flush leaves the sender running. On HTTP 413 the sender splits the request. On 400 or 409 it drops invalid or conflicting records and sends the rest.
 
-HTTP 401 or 403 pauses **all factory delivery on that client** until you initialize a new client. A 403 for one unregistered host also blocks other hosts on the same client. Use a separate client per registered host, with a separate outbox for each, to isolate delivery failures.
+HTTP 401 or 403 pauses **all factory delivery on that client**. Shut down the paused client to release its outbox lock before a replacement can send its pending batches. A 403 for one unregistered host also blocks other hosts on the same client. Use a separate client per registered host, with a separate outbox for each, to isolate delivery failures.
 
 - Up to 512 batches can wait without a copy on disk, including batches whose outbox write failed. When full, the queue drops the oldest of those batches.
 - Set `Config.FactoryOutbox` to a dedicated private directory for restart recovery. The SDK saves the start before invoking the worker. Each batch and its endpoint are written with directory mode `0700` and file mode `0600` on Unix. On Windows, restrict access through the directory ACL. The SDK stores no API key. The next `Init` with that directory replays pending records only to the original endpoint using the current key. Use a separate directory per tenant. A failed write falls back to memory.
@@ -211,9 +213,11 @@ For manual imports, `factory.Send(ctx, batch)` still makes one request. Keep man
 
 ### When a program dies during a step
 
-With `FactoryOutbox`, each client locks a private subdirectory. The next
-`Init` with the same directory and endpoint skips live clients and recovers
-pending batches from unlocked directories. For each unfinished `job.Claude`
+With `FactoryOutbox`, each client locks a private subdirectory. At `Init`
+and every 15 seconds after each scan, a client checks the same outbox for
+other clients using its endpoint. It skips locked directories and recovers
+pending batches from unlocked directories. This also works when a replacement
+starts before the old program exits. For each unfinished `job.Claude`
 or `job.Codex` launch, it records `cancelled` at the last saved activity,
 keeping the original start, links and finish key. A saved final event always
 wins. The step ends with the program, even if the agent survives briefly,
@@ -224,10 +228,10 @@ They are updated with progress and removed after the final batch is saved.
 `Shutdown` retains the lock while an agent step is running. Empty directories
 are removed when the lock is released. Pending batches stay for replay.
 
-Increment `Step.Attempt` for a retry. Reusing an automatically cancelled
-attempt on the recovering client runs the work with a warning and sends no
-second set of factory records. A different end through `Observe` returns
-`ErrObservationConflict`.
+Increment `Step.Attempt` to record a retry. If this client has already
+started or ended the attempt, `job.Claude` and `job.Codex` still run the
+worker and return its result. They warn and skip duplicate factory records.
+This also applies to attempts the client closed automatically.
 
 The SDK never closes steps started with `Observe`. Another process can finish
 them after a restart. Without an outbox, a killed program leaves an agent step

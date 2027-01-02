@@ -108,10 +108,11 @@ the sandbox even after the leader exits. Both can run concurrently. Closing
 a pipe must unblock I/O. After `Wait` returns or a write fails, the SDK reads
 stdout for up to two seconds to receive the final frame. A launcher relaying
 output must finish within that time. Cancellation during cleanup preserves
-the completed turn. The SDK allows one second for `Stop` and any remaining
-wait. A cleanup failure is returned alongside the turn error, if any, and
-the worker may still be running. The SDK
-also uses the launcher for Claude plugin discovery. Make staged files and
+the completed turn. The SDK allows ten seconds for `Stop` and any remaining
+wait. It records the turn's outcome once cleanup finishes or the limit
+expires. Cleanup errors reach the caller alongside any turn error, and a
+successful turn keeps its `completed` status. The worker may still be running
+if cleanup fails. The SDK also uses the launcher for Claude plugin discovery. Make staged files and
 collector data accessible at the same paths.
 
 ## Isolated workers

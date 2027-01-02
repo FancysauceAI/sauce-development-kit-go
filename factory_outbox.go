@@ -24,19 +24,35 @@ func (q *factoryQueue) restore() {
 		return
 	}
 	q.openOwner()
+	q.scanOutbox(true)
+	q.mu.Lock()
+	if q.owner != nil {
+		q.scanTimer = time.AfterFunc(scanInterval, q.rescan)
+	}
+	if len(q.pending) > 0 {
+		q.start()
+	}
+	q.mu.Unlock()
+}
+
+func (q *factoryQueue) scanOutbox(initial bool) {
 	entries, err := os.ReadDir(q.dir)
 	if err != nil {
 		q.fail(errors.New("fancysauce: cannot read factory outbox"))
 		return
 	}
+	prefix := q.ownerPrefix()
 	for _, entry := range entries {
+		if q.client.closed.Load() {
+			return
+		}
 		name := entry.Name()
 		path := filepath.Join(q.dir, name)
-		if entry.IsDir() && q.owner != nil && strings.HasPrefix(name, q.ownerPrefix()) && path != q.owner.Name() {
+		if entry.IsDir() && q.owner != nil && strings.HasPrefix(name, prefix) && path != q.owner.Name() {
 			q.recoverOwner(path)
 			continue
 		}
-		if !entry.Type().IsRegular() {
+		if !initial || !entry.Type().IsRegular() {
 			continue
 		}
 		if strings.HasPrefix(name, ".pending-") {
@@ -68,7 +84,7 @@ func (q *factoryQueue) restoreBatch(path string) {
 		return
 	}
 	if f.Endpoint != q.endpoint {
-		q.client.warn("factory outbox contains batches for another endpoint")
+		q.warn("factory outbox contains batches for another endpoint")
 		return
 	}
 	if q.owner != nil {
@@ -83,9 +99,19 @@ func (q *factoryQueue) restoreBatch(path string) {
 		path = dst
 	}
 	if f.Recovered && len(f.Batch.Events) == 1 {
-		_ = q.rememberEnd(f.Batch.Events[0], true)
+		_, _ = q.rememberEnd(f.Batch.Events[0])
 	}
-	q.append(&queuedRun{Batch: f.Batch, file: path, recovered: f.Recovered})
+	run := &queuedRun{Batch: f.Batch, file: path, recovered: f.Recovered}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.client.closed.Load() {
+		return
+	} // The claimed file stays for the next owner.
+	if q.scanTimer == nil {
+		q.append(run) // Finish the initial scan before starting delivery.
+	} else {
+		q.queue(run)
+	}
 }
 
 var errOutboxWrite = errors.New("fancysauce: cannot persist factory batch, keeping it in memory")

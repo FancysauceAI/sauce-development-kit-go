@@ -236,6 +236,7 @@ func TestShutdownRetainsStepLock(t *testing.T) {
 	var r stepReceiver
 	cfg := r.config(t)
 	c, f := deliveryClient(t, cfg)
+	var replacement *fs.Client
 	// Keep an exec'd child alive across Shutdown. Inheriting the owner's
 	// descriptor would prevent the next client from claiming the final.
 	child := exec.CommandContext(t.Context(), "/bin/cat")
@@ -251,14 +252,17 @@ func TestShutdownRetainsStepLock(t *testing.T) {
 		if err := c.Shutdown(ctx); err != nil {
 			t.Fatal(err)
 		}
-		recoverSteps(t, cfg)
+		replacement, _ = deliveryClient(t, cfg)
 		r.check(t, "late", "")
 		return fs.Result{}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	recoverSteps(t, cfg)
+	fs.Rescan(replacement)
+	if err := replacement.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	r.check(t, "late", "completed")
 }
 
@@ -280,4 +284,90 @@ func TestKilledWithoutOutbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.check(t, "manual", "failed")
+}
+
+func TestOverlappingRestart(t *testing.T) {
+	var r stepReceiver
+	cfg := r.config(t)
+	neighbor := startChild(t, cfg, "neighbor")
+	r.offline.Store(true)
+	waiting := startChild(t, cfg, "offline")
+	a, _ := deliveryClient(t, cfg)
+	b, _ := deliveryClient(t, cfg)
+	neighbor.kill(t)
+	waiting.kill(t)
+	r.offline.Store(false)
+	fs.ScanSoon(a)
+	fs.ScanSoon(b)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.mu.Lock()
+		n := 0
+		for _, e := range r.events {
+			if e.Observation.Status == "cancelled" {
+				n++
+			}
+		}
+		r.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replacement missed unlocked neighbors")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, c := range []*fs.Client{a, b} {
+		if err := c.Shutdown(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.check(t, "neighbor", "cancelled")
+	r.check(t, "offline", "cancelled")
+}
+
+func TestWatchdogBeforeKill(t *testing.T) {
+	for _, mode := range []string{"watchdog", "watchdog-no-launch"} {
+		t.Run(mode, func(t *testing.T) {
+			var r stepReceiver
+			cfg := r.config(t)
+			startChild(t, cfg, mode).kill(t)
+			recoverSteps(t, cfg)
+			r.check(t, mode, "failed")
+		})
+	}
+}
+
+func TestFinalInMemoryWhenDiskFails(t *testing.T) {
+	var r stepReceiver
+	cfg := r.config(t)
+	c, f := deliveryClient(t, cfg)
+	owner := batchDir(t, cfg.FactoryOutbox)
+	_, err := f.Job("disk").Claude(t.Context(), fs.Step{Name: "build"}, func(ctx context.Context, _ []string) (fs.Result, error) {
+		if err := c.ForceFlush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		// A file in place of the directory makes both save and unlink
+		// fail, even for a user with elevated filesystem permissions.
+		if err := os.Rename(owner, owner+".moved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(owner, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return fs.Result{}, nil
+	})
+	if err != nil || c.ForceFlush(t.Context()) == nil {
+		t.Fatal("expected successful work and outbox error", err)
+	}
+	r.check(t, "disk", "completed")
+	if err := os.Remove(owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(owner+".moved", owner); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Shutdown(t.Context())
+	recoverSteps(t, cfg)
+	r.check(t, "disk", "completed")
 }

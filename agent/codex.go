@@ -48,6 +48,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 	if collecting(job) && (a.PluginID != "" || a.ManagedHook != "") && !collector.valid() {
 		return result, errors.New("agent: expected a collector plugin ID or an absolute managed hook path")
 	}
+	var cleanup error
 	step.DeferLaunch = true
 	result.Batch, err = job.Codex(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
 		ctx, cancel := w.runContext(ctx)
@@ -92,7 +93,8 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 			defer release()
 			srv.proof = proof
 		}
-		err := w.execute(ctx, "codex", args, env, func(s stream) error {
+		var turnErr error
+		turnErr, cleanup = w.executeTurn(ctx, "codex", args, env, func(s stream) error {
 			srv.stream = s
 			return srv.turn(w, collector, prompt, !a.DisableRawEvents, &result, &ids)
 		})
@@ -100,7 +102,7 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 			defer r.file.Close()
 			// Wait has finished, including any final rollout writes. Never
 			// invent a response ID when the server omitted usage records.
-			if !errors.Is(err, errWorkerRunning) && r.responses != nil && len(r.responses.native) == 0 && (!ids.NoCollector || job == (fs.Job{})) {
+			if !errors.Is(cleanup, errWorkerRunning) && r.responses != nil && len(r.responses.native) == 0 && (!ids.NoCollector || job == (fs.Job{})) {
 				ids.Requests = r.requests(result.SessionID)
 			}
 		}
@@ -108,9 +110,9 @@ func (a Codex) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string)
 			result.Native = srv.native
 		}
 		result.InstallID, result.Requests = ids.InstallID, ids.Requests
-		return ids, err
+		return ids, turnErr
 	})
-	return result, err
+	return result, withCleanup(err, cleanup)
 }
 
 func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEvents bool, out *Result, ids *fs.Result) error {

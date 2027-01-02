@@ -23,11 +23,20 @@ func lockOwner(dir string) (*os.File, error) {
 		if statErr == nil && pathErr == nil && info.IsDir() && os.SameFile(info, current) {
 			return f, nil
 		}
-		err = os.ErrNotExist
+		unlockOwner(f)
+		return nil, os.ErrNotExist
 	}
 	f.Close()
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return nil, nil
 	}
 	return nil, err
+}
+
+// A forked child can still own a duplicate between fork and exec. Closing
+// just our copy would keep the lock held until that child reaches exec.
+func unlockOwner(f *os.File) {
+	for syscall.Flock(int(f.Fd()), syscall.LOCK_UN) == syscall.EINTR {
+	}
+	f.Close()
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -27,6 +28,7 @@ type Command struct {
 // Closing a pipe must unblock pending I/O. After Wait returns, the SDK
 // reads until the final frame, EOF, cancellation or a two-second drain
 // limit. A launcher relaying stdout must finish within that interval.
+// Stop and any remaining Wait share a ten-second cleanup deadline.
 type Process struct {
 	Stdin      io.WriteCloser
 	Stdout     io.ReadCloser
@@ -56,18 +58,52 @@ func startLocal(ctx context.Context, c Command) (Process, error) {
 		output.Close()
 		return Process{}, err
 	}
-	return Process{Stdin: input, Stdout: output, Wait: cmd.Wait, Stop: func() error {
+	exited := make(chan struct{})
+	return Process{Stdin: input, Stdout: output, Wait: func() error {
+		defer close(exited)
+		return cmd.Wait()
+	}, Stop: func() error {
 		err := stopGroup(cmd)
 		if errors.Is(err, os.ErrProcessDone) {
 			return nil
+		}
+		if runtime.GOOS == "darwin" {
+			return localStopError(err, exited)
 		}
 		return err
 	}}, nil
 }
 
+func localStopError(err error, exited <-chan struct{}) error {
+	// Darwin can report EPERM for a process group containing only a
+	// zombie. Only suppress it once Wait has reaped the leader.
+	if errors.Is(err, syscall.EPERM) {
+		select {
+		case <-exited:
+			return nil
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	return err
+}
+
 func (w Worker) execute(ctx context.Context, binary string, args, env []string, run func(stream) error) error {
+	turn, cleanup := w.executeTurn(ctx, binary, args, env, run)
+	return withCleanup(turn, cleanup)
+}
+
+func withCleanup(turn, cleanup error) error {
+	if cleanup != nil {
+		return errors.Join(turn, cleanup)
+	}
+	return turn
+}
+
+// Finish cleanup before returning, but let the factory record the turn's
+// outcome independently of a sandbox teardown failure.
+func (w Worker) executeTurn(ctx context.Context, binary string, args, env []string, run func(stream) error) (error, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return err, nil
 	}
 	if w.Executable != "" {
 		binary = w.Executable
@@ -81,9 +117,9 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	proc, err := start(ctx, Command{Program: binary, Dir: w.Dir, Args: args, Env: cmd.Environ()})
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return ctx.Err(), nil
 		}
-		return turnError(fmt.Errorf("agent: start worker: %w", err), ProcessExit)
+		return turnError(fmt.Errorf("agent: start worker: %w", err), ProcessExit), nil
 	}
 	if proc.Stdin == nil || proc.Stdout == nil || proc.Stop == nil || proc.Wait == nil {
 		if proc.Stdin != nil {
@@ -102,7 +138,7 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 			}
 			err = errors.Join(err, stopProcess(proc.Stop, exited))
 		}
-		return turnError(err, ProcessExit)
+		return turnError(err, ProcessExit), nil
 	}
 	closeInput := sync.OnceFunc(func() { proc.Stdin.Close() })
 	closeOutput := sync.OnceFunc(func() { proc.Stdout.Close() })
@@ -163,11 +199,7 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 		}
 		err = turnError(err, ProcessExit)
 	}
-	err = turnError(err, Other)
-	if cleanup != nil {
-		return errors.Join(err, cleanup)
-	}
-	return err
+	return turnError(err, Other), cleanup
 }
 
 var errWorkerRunning = errors.New("agent: worker may still be running")
@@ -201,7 +233,7 @@ func (p *protocolInput) Write(data []byte) (int, error) {
 func stopProcess(stop func() error, exited <-chan struct{}) error {
 	stopped := make(chan error, 1)
 	go func() { stopped <- stop() }()
-	limit := time.NewTimer(time.Second)
+	limit := time.NewTimer(10 * time.Second)
 	defer limit.Stop()
 	var err error
 	select {

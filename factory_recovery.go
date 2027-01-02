@@ -21,6 +21,30 @@ type openStep struct {
 	Activity time.Time `json:"activity"`
 }
 
+const scanInterval = 15 * time.Second
+
+// The delivery loop exits when idle and can spend minutes backing off.
+// A one-shot timer lets an idle replacement recover a neighbor independently.
+// Count the scan as a user of our directory until all renames are finished.
+func (q *factoryQueue) rescan() {
+	q.mu.Lock()
+	if q.client.closed.Load() || q.paused != nil {
+		q.mu.Unlock()
+		return
+	}
+	q.steps++
+	q.mu.Unlock()
+	defer q.endStep()
+
+	q.scanOutbox(false)
+
+	q.mu.Lock()
+	if !q.client.closed.Load() && q.paused == nil {
+		q.scanTimer.Reset(scanInterval)
+	}
+	q.mu.Unlock()
+}
+
 func (q *factoryQueue) openOwner() {
 	// A concurrent Init may reclaim an empty directory before we lock it.
 	for range 3 {
@@ -62,8 +86,12 @@ func (q *factoryQueue) endStep() {
 // remain in the unlocked directory for the next Init.
 func (q *factoryQueue) releaseOwner() {
 	if q.stopped && q.steps == 0 && q.owner != nil {
+		for _, path := range q.retryRemoval {
+			_ = os.Remove(path)
+		}
+		q.retryRemoval = nil
 		_ = os.Remove(q.owner.Name())
-		q.owner.Close()
+		unlockOwner(q.owner)
 	}
 }
 
@@ -105,7 +133,7 @@ func (q *factoryQueue) recoverOwner(dir string) {
 		}
 		return
 	}
-	defer lock.Close()
+	defer unlockOwner(lock)
 	if !privateDir(dir) {
 		q.warn(recoveryWarning)
 		return
@@ -118,6 +146,9 @@ func (q *factoryQueue) recoverOwner(dir string) {
 	// Never move a final batch out from under its open record. A crash
 	// anywhere in this pass leaves the same decision for the next owner.
 	for _, entry := range entries {
+		if q.client.closed.Load() {
+			return
+		}
 		name := entry.Name()
 		if !entry.Type().IsRegular() {
 			continue
@@ -136,6 +167,9 @@ func (q *factoryQueue) recoverOwner(dir string) {
 		return
 	}
 	for _, entry := range entries {
+		if q.client.closed.Load() {
+			return
+		}
 		name := entry.Name()
 		if entry.Type().IsRegular() && isBatch(name) {
 			open := filepath.Join(dir, "open-"+strings.TrimPrefix(name, "factory-"))
@@ -147,6 +181,18 @@ func (q *factoryQueue) recoverOwner(dir string) {
 	_ = os.Remove(dir)
 }
 
+func matchesOpen(path string, end Event) bool {
+	if filepath.Base(path) == "open-"+end.EventKey+".json" {
+		return true
+	}
+	// A watchdog can supply its own launch ID or omit it. Preserve the
+	// observation's normal replay key and match the original attempt.
+	data, err := os.ReadFile(path)
+	var open openStep
+	return err == nil && json.Unmarshal(data, &open) == nil &&
+		observationKey(open.Start.Scope, open.Start.Observation, "finish") == observationKey(end.Scope, end.Observation, "finish")
+}
+
 func (q *factoryQueue) closeAbandoned(path string) {
 	final := finalPath(path)
 	if info, err := os.Lstat(final); err == nil {
@@ -156,7 +202,7 @@ func (q *factoryQueue) closeAbandoned(path string) {
 			data, err := os.ReadFile(final)
 			if err == nil && json.Unmarshal(data, &saved) == nil && saved.Endpoint == q.endpoint &&
 				len(saved.Batch.Events) == 1 && saved.Batch.Events[0].Observation.Status != "running" &&
-				filepath.Base(final) == "factory-"+saved.Batch.Events[0].EventKey+".json" {
+				matchesOpen(path, saved.Batch.Events[0]) {
 				q.retire(path)
 				return
 			}
