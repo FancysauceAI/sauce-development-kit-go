@@ -123,24 +123,28 @@ Batch results are buffered in groups of 64. Flush after the last result. A faile
 
 ## Agent factories
 
-The [agent package](agent/README.md) runs Claude Code or Codex with a provisioned collector. Each step automatically queues its nonempty batch for background delivery to `/v1/factory-runs`, even when the worker fails or is canceled. The worker still returns its batch and error. Delivery never reruns a worker.
+```go
+build, buildErr := (agent.Claude{}).Run(ctx, job, fancysauce.Step{Name: "build"}, prompt)
+review, reviewErr := (agent.Codex{}).Run(ctx, job, fancysauce.Step{Name: "review"}, prompt)
+```
 
-For usage from transcripts, opt into `Worker.PersistSession` and provision a plugin or managed Codex hooks in the worker environment. Use the same initialized client. A deployment identifies a registered host and worker installation. The integration ID defaults to `Config.Name`.
+The [agent package](agent/README.md) uses the CLI's normal login, settings, plugins, skills, MCP servers, model and tools in the current folder. The SDK passes a small environment. Provider keys in your process stay private unless you set `Worker.APIKey` or list their names in `Worker.Env`. Actions that need a human decision are declined. Sessions are saved by default. Set `Worker.Ephemeral` to opt out.
+
+Create the job with your initialized client and registered host. The integration ID defaults to `Config.Name`.
 
 ```go
-factory, err := fancy.Factory(deployment)
+factory, err := fancy.Factory(fancysauce.Deployment{
+    TenantID: tenantID, Host: host, Namespace: namespace,
+})
 if err != nil {
     return err
 }
 job := factory.Job(runID)
-out, err := builder.Run(ctx, job, fancysauce.Step{
-    Name: "build", Visit: visit, Attempt: attempt, LaunchID: launchID,
-}, prompt)
-if err != nil {
-    return err
-}
-useAnswer(out.Text)
 ```
+
+The SDK discovers the loaded collector's installation. `Deployment.InstallID` can override it. With no verified collector, the worker runs and the SDK warns once per CLI per client and reports the step without collector evidence. Set `Worker.RequireCollector` to fail before sending the prompt if verification fails.
+
+Each step automatically queues its nonempty batch for background delivery to `/v1/factory-runs`, including failed and canceled runs. The worker still returns its result, batch and error. Delivery never reruns a worker.
 
 You choose the provider, concurrency and worker retry policy. Visit and attempt default to one and can arrive in any order. Omit the launch ID for a fresh one. Use `factory.Run` for a callback-scoped job. The [offline example](examples/agents/main.go) shows the lower-level `job.Claude` and `job.Codex` callbacks with synthetic worker results.
 
@@ -192,7 +196,7 @@ factory, err := fancy.Factory(fancysauce.Deployment{})
 if err != nil {
     return err
 }
-out, err := builder.Run(ctx, factory.Job(""), fancysauce.Step{}, prompt)
+out, err := (agent.Claude{}).Run(ctx, factory.Job(""), fancysauce.Step{}, prompt)
 ```
 
 The same call sites also work with populated deployment, job and step fields. The SDK ignores those fields, passes no factory environment additions to callbacks and returns an empty batch even on failure. Claude and Codex still return provider output and errors. On an open client, `factory.Send` returns nil without sending anything, including previously stored batches. Keep any queued records until you can deliver them through an enabled client.

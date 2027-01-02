@@ -1,75 +1,81 @@
 # Agent workers
 
-The optional `agent` package wraps a single Claude Code or Codex invocation. Configure the SDK and create a [factory job](../README.md) first. With factory attribution enabled (the default), the factory's installation ID must match the worker's registered collector installation. Use a separate factory when installations differ.
+Use a [factory job](../README.md#agent-factories) with either local CLI.
 
 ```go
-import "github.com/FancysauceAI/sauce-development-kit-go/agent"
+build, buildErr := (agent.Claude{}).Run(ctx, job, fancysauce.Step{Name: "build"}, prompt)
+review, reviewErr := (agent.Codex{}).Run(ctx, job, fancysauce.Step{Name: "review"}, prompt)
 ```
 
-## Automatic delivery
+Import `github.com/FancysauceAI/sauce-development-kit-go/agent`. Each call starts in the current folder with the user's home, CLI login, settings, plugins, skills, MCP servers, model and tools. Use a trusted workspace. Tools and hooks that already have permission can run. Claude disables interactive permission prompts. The SDK declines Codex approval requests and returns empty answers to input requests so the turn can continue.
 
-`Claude.Run` and `Codex.Run` queue each nonempty batch through the job's client, including partial results from failed or canceled turns. Use `out.Text` and `out.Native` in your application. Only `out.Batch` goes to the receiver. The lower-level `job.Claude` and `job.Codex` callbacks use the same queue.
+**The process environment is filtered.** The SDK passes `HOME`, `PATH`, `USER`, `LOGNAME`, `SHELL` and `TMPDIR` when available. This preserves program lookup and the macOS keychain user. Linux also gets `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` for login services. Windows gets `USERPROFILE`, `SYSTEMROOT`, `PATHEXT`, `TEMP` and `TMP`. Each CLI gets its own config directory and the SDK's runtime and factory variables. Provider keys, proxy settings and variables needed by custom tools must be supplied explicitly. Keep the SDK key in the coordinator.
 
-Call `ForceFlush(ctx)` at a delivery boundary and `Shutdown(ctx)` on exit with a fresh, bounded context. Set `Config.FactoryOutbox` for restart recovery. See [delivery and recovery](../README.md#delivery-and-recovery) for warnings, retry behavior and manual imports.
+## Overrides
 
-## Collecting usage
+Set shared fields in the embedded `agent.Worker`. A CLI config directory from the program still applies when you change only `Home`.
 
-Set `Worker.PersistSession: true` to let FancyTab read Claude transcripts or Codex rollouts. The CLI then retains local files that can contain prompts and responses. Use a private worker home and set a retention policy. The default keeps sessions ephemeral. Factory events and request IDs alone cannot establish usage delivery.
+| Field | Effect |
+| --- | --- |
+| `Worker.Home` | Set the worker's home, including the collector's sign-in location. |
+| `Worker.Dir` | Change the working directory. |
+| `Worker.Executable` | Pin the executable instead of finding `claude` or `codex` on `PATH`. |
+| `Worker.Model` | Select a model. Omit to use the CLI default. |
+| `Worker.APIKey` | Supply a provider key. Codex uses a Responses provider with the key in the child environment. |
+| `Worker.BaseURL` | Set the provider URL. HTTPS is required outside loopback. A URL alone keeps the CLI login. |
+| `Worker.Env` | Inherit the named variables, for example `[]string{"HTTPS_PROXY"}`. Explicit SDK settings take precedence. |
+| `Worker.MCPServers` | Map server names to CLI-native configs. Nil uses CLI settings. Claude uses strict MCP config. Codex receives `mcp_servers` on thread start and supports per-server `enabled_tools` and `disabled_tools`. |
+| `Worker.Timeout` | Bound the run, default 30 seconds. An earlier context deadline wins. |
+| `Worker.Ephemeral` | Disable local session persistence. This can prevent usage collection. |
+| `Worker.RequireCollector` | Require a verified collector and installation before sending the prompt. |
+| `Claude.ConfigDir` | Override `CLAUDE_CONFIG_DIR`, normally `~/.claude`. |
+| `Claude.SettingSources` | Choose setting sources such as `user`, `project` and `local`. Nil keeps defaults. An empty slice selects none. |
+| `Claude.PluginDirs` | Add local plugins. The SDK stages only recognized hooks from a local collector bundle and skips it if a collector is already enabled. |
+| `Claude.Tools` | Choose available built-in tools. Nil keeps defaults. An empty slice disables them. |
+| `Claude.MaxTurns` | Set Claude's turn limit. Zero leaves it to the CLI. |
+| `Codex.CodexHome` | Override `CODEX_HOME`, normally `~/.codex`. |
+| `Codex.Sandbox` | Set the thread sandbox, for example `"read-only"` or `"workspace-write"`. |
+| `Codex.Config` | Pass TOML values as `-c key=value` in sorted key order. SDK settings win on duplicate keys. |
+| `Codex.PluginID` | Require a particular collector plugin ID including its marketplace suffix for attribution. |
+| `Codex.ManagedHook` | Use an absolute, operator-provisioned system wrapper path instead of a plugin ID. Set `Deployment.InstallID` for this case. |
+| `Codex.DisableRawEvents` | Keep session attribution and skip raw provider response IDs. |
 
-With SDK attribution enabled, both workers require `SessionStart` and `UserPromptSubmit`. Persistent workers also require `Stop`. A failed turn can end without a final hook, so usage can remain incomplete.
+Codex runs one app-server turn. Use `Config` for features such as the shell, web search, apps or individual plugins. These keys belong to [Codex](https://developers.openai.com/codex/config-reference/) and can change with its version. Keep secrets out of command-line options, including Claude's MCP config.
 
-## Claude Code
+## Isolated workers
+
+Use a private home, a clean working directory, a trusted executable search path and explicit config directories. Provision the collector and review its trust separately if you need attribution. The SDK never installs plugins or grants trust.
 
 ```go
+worker := agent.Worker{
+    Home: home, Dir: checkout, Model: model, APIKey: providerKey,
+    MCPServers: map[string]map[string]any{}, Ephemeral: true,
+    RequireCollector: true,
+}
 builder := agent.Claude{
-    Worker: agent.Worker{
-        Home: workerHome, Dir: checkout, Model: model,
-        APIKey: os.Getenv("ANTHROPIC_API_KEY"), PersistSession: true,
-    },
-    PluginDir: pinnedCollectorDir,
+    Worker: worker, ConfigDir: filepath.Join(home, ".claude"),
+    SettingSources: []string{}, Tools: []string{}, MaxTurns: 1,
+    PluginDirs: []string{collectorDir},
 }
-out, err := builder.Run(ctx, job, fancysauce.Step{Name: "build"}, prompt)
-if err != nil {
-    return err
-}
-useAnswer(out.Text)
-```
 
-Supply the root of a trusted, immutable FancyTab release. The SDK mounts only recognized Go or legacy Node collector commands and checks the Go launcher and platform binary. It waits for Claude to acknowledge the plugin before sending a prompt and checks the plugin and session at initialization. Only top-level assistant request IDs from that session count. Claude runs one turn with tools disabled.
-
-## Codex
-
-```go
+worker.Model, worker.APIKey = reviewModel, reviewKey
 reviewer := agent.Codex{
-    Worker: agent.Worker{
-        Home: reviewHome, Dir: checkout, Model: reviewModel,
-        APIKey: os.Getenv("OPENAI_API_KEY"), PersistSession: true,
-    },
-    PluginID: installedPluginID,
+    Worker: worker, CodexHome: filepath.Join(home, ".codex"),
+    PluginID: installedPluginID, Sandbox: "read-only",
+    Config: map[string]string{"web_search": `"disabled"`, "features.shell_tool": "false"},
 }
-out, err := reviewer.Run(ctx, job, fancysauce.Step{Name: "review"}, prompt)
 ```
 
-Choose one collector configuration.
+Use a trusted, immutable Claude collector bundle. The SDK checks the Go launcher and platform binary or the legacy Node entry point before staging it. For Codex, provision a trusted collector in the selected home or use a managed wrapper. Each managed command must run that exact path followed by the hook event name. The CLI's own policy and system settings still apply. Use OS isolation for untrusted workloads.
 
-- **Plugin** — Install FancyTab in the worker's Codex home, review its hooks using `/hooks` and pass its exact plugin ID including the marketplace suffix.
-- **Managed** — If the operator already provisioned system hooks, replace `PluginID` with `ManagedHook: "/etc/codex/hooks/fancysauce.sh"`. Use the actual absolute wrapper path without arguments. Each command must run that path followed by its event name, for example `/etc/codex/hooks/fancysauce.sh Stop`. Codex must report a managed source and managed trust. A user, project or command-line hook cannot stand in for system policy.
+## Collection and delivery
 
-The SDK checks both the directory and thread hook lists before sending the prompt, then checks completion on the root turn. It never grants trust. Test the wrapper with the dedicated worker home. A wrapper that only accepts a specific home or depends on parent environment variables can exit successfully without collecting anything. Workers inherit only the configured home, search path and explicit SDK variables.
+The SDK checks Claude's loaded plugins or the Codex directory and thread hook lists. It reads `install.json` from the matching plugin data folder. If the file is missing, the SDK checks again at the end of the turn so a first session can count. Strict mode needs the ID up front. `Deployment.InstallID` overrides the ID only. It cannot make a missing or untrusted collector valid.
 
-Codex runs one read-only turn with approvals disabled. Raw response completions supply exact response IDs. When each response agrees with the corresponding cumulative usage update, the SDK also supplies FancyTab's `eventUuid`. Incomplete or contradictory counts leave the UUID absent for the whole turn. The SDK keeps valid native IDs. Set `DisableRawEvents: true` for session links only.
+A missing, ambiguous or unverified collector triggers one warning per CLI per client. The SDK sends the step without launch evidence, session links or provider IDs. Failures in unrelated hooks do not invalidate the collector. Strict mode can also return a runtime error if the collector changes or fails after startup. Local transcripts and rollouts can contain prompts and answers. Set an appropriate retention policy.
 
-If you already run the CLI yourself, use `job.Codex` and return `fancysauce.Request{TurnID: turnID, ResponseID: responseID, EventUUID: verifiedUUID}`. Leave the UUID empty unless you can verify it. It never replaces the native IDs.
+`Result.Text` and `Result.Native` hold the answer and final provider frame. `SessionID` identifies the Claude session or Codex thread. `Plugins` lists Claude plugin names or Codex plugin IDs with enabled hooks. Only `Batch` goes to the factory receiver. The SDK uses top-level Claude request IDs and Codex response IDs. It includes a Codex event UUID only when raw and cumulative token counts agree. A completed hook alone cannot establish usage delivery.
 
-## When another adapter owns attribution
+Each nonempty batch queues automatically, even on failure or cancellation. Use `ForceFlush(ctx)` at delivery boundaries and `Shutdown(ctx)` with a fresh deadline on exit. See [delivery and recovery](../README.md#delivery-and-recovery) for durable storage and retries.
 
-With [`DisableFactoryAttribution: true`](../README.md#run-agents-without-sdk-factory-attribution), omit `Claude.PluginDir`, `Codex.PluginID` and `Codex.ManagedHook`. The SDK skips Claude plugin staging, Codex hook checks and raw response subscriptions. It adds no factory references. The CLI can still run hooks already configured in the worker home. Use a clean home if you want no hooks. Provider credentials, worker isolation, timeouts and session validation still apply.
-
-When switching to SDK attribution, stop the other writer for **new executions**. Let it finish runs it already owns. Keep the collector enabled.
-
-## Runtime assumptions
-
-- Use a dedicated worker home, a trusted executable search path with Bash for Go bundles or Node.js for legacy bundles, and an externally isolated workspace. The caller provisions the CLI, provider credentials and the collector. Only the coordinator needs the FancySauce API key. Put the provider key in `Worker.APIKey`.
-- The default executables are `claude` and `codex`. Pin them with `Worker.Executable`. The protocols were exercised against Claude Code 2.1.358 and Codex CLI 0.180.0 with local model responses and recording hooks. Recheck plugin support and experimental raw events when upgrading.
-- The timeout defaults to 30 seconds, subject to the caller's context. Set `Worker.Timeout` to override it. Each protocol frame is limited to 4 MiB.
-- A runtime error can occur after the model receives the prompt. A successful hook does not establish collector upload or billing attribution.
+When [another adapter owns attribution](../README.md#run-agents-without-sdk-factory-attribution), `DisableFactoryAttribution` skips collector staging, verification, raw response subscriptions and factory reporting. Independently configured CLI hooks can still run.
