@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -86,7 +87,7 @@ func TestLiveAgentProgress(t *testing.T) {
 			if err := c.ForceFlush(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if cli == "codex" && (len(got.Evidence) != 3 || got.Evidence[1].ResponseID != "a" || got.Evidence[2].ResponseID != "b" || got.Evidence[1].EventUUID == got.Evidence[2].EventUUID) {
+			if cli == "codex" && (len(got.Evidence) != 3 || got.Evidence[1].ResponseID != "a" || got.Evidence[2].ResponseID != "b" || got.Evidence[1].EventUUID != "e4e985fa-3322-cabb-80b3-96f10f4f00b8" || got.Evidence[2].EventUUID != "8f3370f4-7f1a-ac1f-9ad1-e00463c50a7e") {
 				t.Fatal("expected two distinct final UUIDs", got)
 			}
 			if !reflect.DeepEqual(out.Batch, got) {
@@ -108,10 +109,50 @@ func agreeingCodex(t *testing.T) string {
 }
 
 func TestCodexInterruptedRequests(t *testing.T) {
-	terminal(t)
-	put(t, "dialogue", agreeingCodex(t))
-	out, err := (Codex{}).Run(t.Context(), testJob(t, "install", nil), step, "hello")
-	if err == nil || len(out.Batch.Evidence) != 3 || out.Batch.Evidence[1].EventUUID != "" || out.Batch.Evidence[2].EventUUID != "" {
-		t.Fatal("expected both native IDs on early exit", err, out.Batch)
+	for _, tc := range []string{"exit", "timeout", "cancel"} {
+		t.Run(tc, func(t *testing.T) {
+			terminal(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			script := agreeingCodex(t)
+			var w Worker
+			if tc == "timeout" {
+				w.Timeout = time.Second
+				script += "wait\n"
+			}
+			if tc == "cancel" {
+				// Wait for the SDK to consume both raw IDs before interrupting it.
+				script += `{"id":"seen","method":"item/fileChange/requestApproval","params":{}}
+read
+wait
+`
+				go func() {
+					for {
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(5 * time.Millisecond):
+							data, _ := os.ReadFile("invocation")
+							if strings.Contains(string(data), `"id":"seen"`) {
+								cancel()
+								return
+							}
+						}
+					}
+				}()
+				w.Timeout = 5 * time.Second
+			}
+			put(t, "dialogue", script)
+			out, err := (Codex{Worker: w}).Run(ctx, testJob(t, "install", nil), step, "hello")
+			if err == nil || tc == "timeout" && !errors.Is(err, context.DeadlineExceeded) || tc == "cancel" && !errors.Is(err, context.Canceled) || len(out.Batch.Evidence) != 3 {
+				t.Fatal("expected interrupted turn with two requests", err, out.Batch)
+			}
+			for i, id := range []string{"a", "b"} {
+				r := out.Batch.Evidence[1+i]
+				if r.ResponseID != id || r.EventUUID != "" {
+					t.Fatal("expected only native IDs", r)
+				}
+			}
+		})
 	}
 }
