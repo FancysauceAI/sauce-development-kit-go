@@ -229,7 +229,7 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		}
 	}
 	batch := p.batch
-	p.batch, p.seen = Batch{}, nil
+	p.batch, p.seen, p.pending = Batch{}, nil, nil
 	p.mu.Unlock()
 	if p.launch.InstallID == "" || result.NoCollector {
 		msg := "collector unavailable or unverified"

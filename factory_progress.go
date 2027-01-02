@@ -18,9 +18,16 @@ func ReportProgress(ctx context.Context, update Result) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.done && !p.start.Observation.StartedAt.IsZero() {
-		p.record(update, nil)
+	if p.done {
+		return
 	}
+	if p.start.Observation.StartedAt.IsZero() {
+		// Worker.Start still owns the request slice and may reuse it.
+		update.Requests = slices.Clone(update.Requests)
+		p.pending = append(p.pending, update)
+		return
+	}
+	p.record(update, nil)
 }
 
 type stepProgress struct {
@@ -30,6 +37,7 @@ type stepProgress struct {
 	start   Event
 	open    string
 	session string
+	pending []Result
 	seen    map[string]bool
 	batch   Batch
 	done    bool
@@ -41,6 +49,10 @@ func (p *stepProgress) started(at time.Time) {
 	if !p.done && p.start.Observation.StartedAt.IsZero() {
 		p.start.Observation.StartedAt = at
 		p.queue(Batch{Events: []Event{p.start}}, false, nil)
+		for _, update := range p.pending {
+			p.record(update, nil)
+		}
+		p.pending = nil
 	}
 }
 
