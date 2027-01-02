@@ -22,7 +22,7 @@ func TestLiveAgentProgress(t *testing.T) {
 			script := claudeStart + claudeInit + strings.Replace(claudeDone, `{"type":"result"`, "hold\n"+`{"type":"result"`, 1)
 			if cli == "codex" {
 				run = (Codex{}).Run
-				script = strings.Replace(codexDialogue(t, "trusted"), codexDone, "hold\n"+codexDone, 1)
+				script = agreeingCodex(t) + "hold\n" + codexDone
 			}
 			put(t, "dialogue", script)
 			progress := make(chan struct{}, 1)
@@ -35,7 +35,10 @@ func TestLiveAgentProgress(t *testing.T) {
 				got.Events = append(got.Events, b.Events...)
 				got.Evidence = append(got.Evidence, b.Evidence...)
 				for _, e := range b.Evidence {
-					if e.RequestID == "req" || e.ResponseID == "response" {
+					if cli == "codex" && e.Kind == "request" && (len(got.Events) != 3 || e.EventUUID == "") {
+						t.Error("premature or uncorrelated Codex request", e)
+					}
+					if e.RequestID == "req" || cli == "codex" && e.Kind == "launch" {
 						if len(got.Events) != 2 || got.Events[0].Observation.Status != "running" || len(got.Events[1].Observation.Links) != 1 {
 							t.Error("missing live start or session")
 						}
@@ -54,7 +57,7 @@ func TestLiveAgentProgress(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			done := make(chan struct{})
 			var out Result
@@ -69,6 +72,10 @@ func TestLiveAgentProgress(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("no live progress")
 			}
+			if cli == "codex" {
+				// Keep the fake CLI open past two automatic delivery windows.
+				<-time.After(2200 * time.Millisecond)
+			}
 			if err := os.WriteFile("release", nil, 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -79,9 +86,32 @@ func TestLiveAgentProgress(t *testing.T) {
 			if err := c.ForceFlush(ctx); err != nil {
 				t.Fatal(err)
 			}
+			if cli == "codex" && (len(got.Evidence) != 3 || got.Evidence[1].ResponseID != "a" || got.Evidence[2].ResponseID != "b" || got.Evidence[1].EventUUID == got.Evidence[2].EventUUID) {
+				t.Fatal("expected two distinct final UUIDs", got)
+			}
 			if !reflect.DeepEqual(out.Batch, got) {
 				t.Fatal("returned records differ from those delivered", out.Batch, got)
 			}
 		})
+	}
+}
+
+func agreeingCodex(t *testing.T) string {
+	s, _, _ := strings.Cut(codexDialogue(t, "trusted"), `{"method":"rawResponse/completed"`)
+	const total = `{"inputTokens":48346,"cachedInputTokens":44032,"outputTokens":392,"totalTokens":48738}`
+	for _, v := range []struct{ id, last, sum string }{{"a", usageA, usageA}, {"b", usageB, total}} {
+		s += `{"method":"rawResponse/completed","params":{"threadId":"thread","turnId":"turn","responseId":"` + v.id + `","usage":` + v.last + `}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thread","turnId":"turn","tokenUsage":{"last":` + v.last + `,"total":` + v.sum + `}}}
+`
+	}
+	return s
+}
+
+func TestCodexInterruptedRequests(t *testing.T) {
+	terminal(t)
+	put(t, "dialogue", agreeingCodex(t))
+	out, err := (Codex{}).Run(t.Context(), testJob(t, "install", nil), step, "hello")
+	if err == nil || len(out.Batch.Evidence) != 3 || out.Batch.Evidence[1].EventUUID != "" || out.Batch.Evidence[2].EventUUID != "" {
+		t.Fatal("expected both native IDs on early exit", err, out.Batch)
 	}
 }

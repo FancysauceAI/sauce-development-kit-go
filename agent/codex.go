@@ -171,6 +171,13 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 	}
 	completed := map[string]bool{}
 	var responses codexResponses
+	// Only the completed turn can establish the collector UUIDs. Preserve
+	// native IDs on an interrupted stream, without publishing them early.
+	defer func() {
+		if hooks != nil && ids.InstallID != "" && ids.NoCollector && len(responses.native) > 0 {
+			ids.SessionID, ids.Requests, ids.NoCollector = thread, responses.native, false
+		}
+	}()
 	var messages []string
 	for {
 		var f frame
@@ -195,20 +202,17 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 				continue
 			}
 			if r.Status != "completed" || (r.HandlerType != "" && r.HandlerType != "command") || r.ExecutionMode == "async" {
+				hooks = nil
 				if w.RequireCollector {
 					return errors.New("agent: Codex collector hook failed")
 				}
-				hooks = nil
 				continue
 			}
 			completed[r.EventName] = true
 		case "rawResponse/completed":
 			if rawEvents && p.TurnID == turn {
 				responses.add(turn, p.ResponseID, p.Usage)
-				if hooks != nil && ids.InstallID != "" && p.ResponseID != "" {
-					// Published native IDs cannot be amended with a UUID later.
-					fs.ReportProgress(s.ctx, fs.Result{Requests: []fs.Request{{TurnID: turn, ResponseID: p.ResponseID}}})
-				}
+
 			}
 		case "thread/tokenUsage/updated":
 			if rawEvents && p.TurnID == turn {
@@ -232,10 +236,10 @@ func (s *server) turn(w Worker, collector codexCollector, prompt string, rawEven
 			for event := range hooks {
 				// A failed turn may not invoke Stop. Keep any native response IDs.
 				if !completed[event] && (event != "stop" || final.Status == "completed") {
+					hooks = nil
 					if w.RequireCollector {
 						return errors.New("agent: missing Codex collector hook completion")
 					}
-					hooks = nil
 					break
 				}
 			}

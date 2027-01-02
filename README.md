@@ -146,7 +146,7 @@ The SDK discovers the loaded collector's installation. `Deployment.InstallID` ca
 
 The SDK queues a `running` event before starting the worker and reports verified sessions and requests as they arrive. It groups progress updates for up to a second. Completion, failure or cancellation queues the final event. Delivery runs in the background. The returned `Batch` includes all records, including those already delivered.
 
-Inside a custom launcher, call `fancysauce.ReportProgress(ctx, fancysauce.Result{InstallID: install, SessionID: session})` with the callback context. Send requests in later updates using `Result.Requests`. Returning all IDs at the end still works. A configured installation queues launch evidence at startup. Set `Step.DeferLaunch` when the launcher must verify it first.
+Inside a custom launcher, call `fancysauce.ReportProgress(ctx, fancysauce.Result{InstallID: install, SessionID: session})` with the callback context. Send requests in later updates using `Result.Requests`. Report a Codex request live only with its final UUID. Otherwise return it at the end. Returning all IDs at the end still works. A configured installation queues launch evidence at startup. Set `Step.DeferLaunch` when the launcher must verify it first.
 
 You choose the provider, concurrency and worker retry policy. Visit and attempt default to one and can arrive in any order. Omit the launch ID for a fresh one. Use `factory.Run` for a callback-scoped job. The [offline example](examples/agents/main.go) shows the lower-level `job.Claude` and `job.Codex` callbacks with synthetic worker results.
 
