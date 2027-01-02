@@ -163,6 +163,7 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 		binary = w.Executable
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
+	prepareProcess(cmd)
 	cmd.Dir = w.Dir
 	cmd.Env = w.environment(env)
 	input, err := cmd.StdinPipe()
@@ -184,7 +185,11 @@ func (w Worker) execute(ctx context.Context, binary string, args, env []string, 
 	err = run(stream{ctx, input, lines})
 	stop()
 	input.Close()
-	_ = cmd.Process.Kill()
+	if ctx.Err() != nil {
+		_ = stopGroup(cmd)
+	} else {
+		_ = cmd.Process.Kill()
+	}
 	_ = cmd.Wait()
 	if ctx.Err() != nil {
 		return ctx.Err()

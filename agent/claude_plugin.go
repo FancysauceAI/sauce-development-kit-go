@@ -185,6 +185,8 @@ func (a Claude) installed(ctx context.Context, env []string) (bool, error) {
 		args = append([]string{"--setting-sources", strings.Join(a.SettingSources, ",")}, args...)
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
+	prepareProcess(cmd)
+	cmd.Cancel = func() error { return stopGroup(cmd) }
 	cmd.Dir, cmd.Env = a.Dir, a.environment(env)
 	data, err := cmd.Output()
 	if err != nil {
