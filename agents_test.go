@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"slices"
@@ -16,10 +18,15 @@ import (
 
 func client(t *testing.T, host string) *fs.Factory {
 	t.Helper()
-	sdk, err := fs.Init(fs.Config{APIKey: "fs_test_offline", Name: "scheduler"})
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(receiver.Close)
+	sdk, err := fs.Init(fs.Config{APIKey: "fs_test_offline", Name: "scheduler", Endpoint: receiver.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = sdk.Shutdown(context.Background()) })
 	c, err := sdk.Factory(fs.Deployment{TenantID: "tenant-a", Host: host, Namespace: "pool-1", InstallID: "install-1"})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +65,7 @@ func TestDeliveryParity(t *testing.T) {
 		if err != c.err {
 			t.Fatal(err)
 		}
-		e := batch.Events[0]
+		e := batch.Events[len(batch.Events)-1]
 		if e.EventKey == "" || e.Observation.StartedAt.IsZero() || e.Observation.EndedAt.Before(e.Observation.StartedAt) {
 			t.Fatalf("invalid event: %+v", e)
 		}
@@ -88,7 +95,7 @@ func TestCallerOwnsExecution(t *testing.T) {
 	for _, attempt := range []int{3, 1, 1} {
 		batch, err := job.Claude(ctx, fs.Step{Name: "build", Visit: 2, Attempt: attempt}, func(received context.Context, env []string) (fs.Result, error) {
 			calls++
-			if received != ctx || len(env) != 5 || !slices.Contains(env, "SOUS_RUN_ID=job-42") ||
+			if received.Done() != ctx.Done() || len(env) != 5 || !slices.Contains(env, "SOUS_RUN_ID=job-42") ||
 				!slices.Contains(env, "FANCYSAUCE_FACTORY_RUN_ENV=SOUS_RUN_ID") ||
 				!slices.Contains(env, "FANCYSAUCE_FACTORY_LAUNCH_ENV=SOUS_LAUNCH_ID") ||
 				!slices.Contains(env, "FANCYSAUCE_FACTORY_NAMESPACE=pool-1") {
@@ -122,7 +129,7 @@ func TestOnlyExactProviderIDs(t *testing.T) {
 		{SessionID: "thread", Requests: []fs.Request{{ResponseID: "r"}, {TurnID: "t"}, {TurnID: "t", ResponseID: "r", RequestID: "q"}, {TurnID: "t", ResponseID: "not an identifier"}}},
 	} {
 		b, err := job.Codex(t.Context(), fs.Step{Name: "review"}, func(context.Context, []string) (fs.Result, error) { return r, context.Canceled })
-		if err != context.Canceled || len(b.Evidence) != 1 || b.Events[0].Observation.Status != "cancelled" {
+		if err != context.Canceled || len(b.Evidence) != 1 || b.Events[1].Observation.Status != "cancelled" {
 			t.Fatalf("unexpected claim %+v err %v", b, err)
 		}
 	}
@@ -176,5 +183,42 @@ func TestCodexEventUUID(t *testing.T) {
 	})
 	if err != nil || len(b.Evidence) != 1 {
 		t.Fatal("accepted Codex evidence for Claude", err)
+	}
+}
+
+func TestCollectorWarningCanFlushStep(t *testing.T) {
+	stored := make(chan struct{}, 1)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stored <- struct{}{}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer receiver.Close()
+	var sdk *fs.Client
+	warned := false
+	warn := func(string) {
+		warned = true
+		if err := sdk.ForceFlush(t.Context()); err != nil {
+			t.Error(err)
+		}
+		select {
+		case <-stored:
+		default:
+			t.Error("collector warning preceded step delivery after flush")
+		}
+	}
+	sdk, err := fs.Init(fs.Config{APIKey: "fs_test", Name: "scheduler", Endpoint: receiver.URL, Warn: warn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdk.Shutdown(t.Context())
+	f, err := sdk.Factory(fs.Deployment{TenantID: "tenant", Host: "worker", Namespace: "pool"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.Job("job").Claude(t.Context(), fs.Step{Name: "build"}, func(context.Context, []string) (fs.Result, error) {
+		return fs.Result{}, nil
+	})
+	if err != nil || !warned {
+		t.Fatal("expected collector warning", err)
 	}
 }

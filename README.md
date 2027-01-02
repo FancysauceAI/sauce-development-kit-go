@@ -123,24 +123,32 @@ Batch results are buffered in groups of 64. Flush after the last result. A faile
 
 ## Agent factories
 
-The [agent package](agent/README.md) runs Claude Code or Codex with a provisioned collector. For usage from transcripts, opt into `Worker.PersistSession` and provision a plugin or managed Codex hooks in the worker environment. Use the same initialized client. A deployment identifies a registered host and worker installation. The integration ID defaults to `Config.Name`.
+```go
+build, buildErr := (agent.Claude{}).Run(ctx, job, fancysauce.Step{Name: "build"}, prompt)
+review, reviewErr := (agent.Codex{}).Run(ctx, job, fancysauce.Step{Name: "review"}, prompt)
+```
+
+The [agent package](agent/README.md) uses the CLI's normal login, settings, plugins, skills, MCP servers, model and tools in the current folder. The SDK passes a small environment. Provider keys in your process stay private unless you set `Worker.APIKey` or list their names in `Worker.Env`. Actions that need a human decision are declined. Sessions are saved by default. Set `Worker.Ephemeral` to opt out.
+
+Create the job with your initialized client and registered host. The integration ID defaults to `Config.Name`.
 
 ```go
-factory, err := fancy.Factory(deployment)
+factory, err := fancy.Factory(fancysauce.Deployment{
+    TenantID: tenantID, Host: host, Namespace: namespace,
+})
 if err != nil {
     return err
 }
 job := factory.Job(runID)
-out, workerErr := builder.Run(ctx, job, fancysauce.Step{
-    Name: "build", Visit: visit, Attempt: attempt, LaunchID: launchID,
-}, prompt)
-if len(out.Batch.Events) > 0 {
-    record(out.Batch)
-}
-return workerErr
 ```
 
-The caller provides `record`, chooses the provider and owns retries, concurrency, persistence and recovery. Visit and attempt default to one and can arrive in any order. Omit the launch ID for a fresh one. Use `factory.Run` for a callback-scoped job. The [offline example](examples/agents/main.go) shows the lower-level `job.Claude` and `job.Codex` callbacks with synthetic worker results.
+The SDK discovers the loaded collector's installation. `Deployment.InstallID` can override it. With no verified collector, the worker runs and the SDK warns once per CLI per client and reports the step without collector evidence. Set `Worker.RequireCollector` to require preflight checks before the prompt and session ownership checks after startup.
+
+The SDK queues a `running` event before starting the worker and reports verified sessions and requests as they arrive. It groups progress updates for up to a second. Completion, failure or cancellation queues the final event. Delivery runs in the background. The returned `Batch` includes all records, including those already delivered.
+
+Inside a custom launcher, call `fancysauce.ReportProgress(ctx, fancysauce.Result{InstallID: install, SessionID: session})` with the callback context. Send requests in later updates using `Result.Requests`. Report a Codex request live only with its final UUID. Otherwise return it at the end. Returning all IDs at the end still works. A configured installation queues launch evidence at startup. Set `Step.DeferLaunch` when the launcher must verify it first.
+
+You choose the provider, concurrency and worker retry policy. Visit and attempt default to one and can arrive in any order. Omit the launch ID for a fresh one. Use `factory.Run` for a callback-scoped job. The [offline example](examples/agents/main.go) shows the lower-level `job.Claude` and `job.Codex` callbacks with synthetic worker results.
 
 ```sh
 go run ./examples/agents
@@ -148,7 +156,30 @@ go run ./examples/agents
 
 Factory evidence includes the launch, original session and exact provider IDs when available. A session on its own cannot establish request ownership. Keep application labels outside the factory payload. Choose one writer for each execution.
 
-Call `factory.Send(ctx, batch)` explicitly to post JSON to `/v1/factory-runs`. It uses the initialized tenant key, requires a registered integration and host, and expects HTTP 204. Split payloads above 250 records or 512 KiB. A delivery failure never reruns a worker. Trace flushing does not submit factory data.
+### Delivery and recovery
+
+Call `fancy.ForceFlush(ctx)` to wait for records already queued, even during a step. Finish running jobs before calling `fancy.Shutdown(ctx)` on exit. Use a fresh context with a deadline so a canceled worker or a prolonged outage doesn't prevent a clean exit.
+
+```go
+defer func() {
+    ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+    defer cancel()
+    if err := fancy.Shutdown(ctx); err != nil {
+        log.Print(err)
+    }
+}()
+```
+
+The sender joins small batches and limits each request to 250 records and 512 KiB. It retries network errors, HTTP 429 and 5xx with exponential backoff. A `Retry-After` value in seconds can extend the delay. A canceled flush leaves the sender running. On HTTP 413 the sender splits the request. On 400 or 409 it drops invalid or conflicting records and sends the rest.
+
+HTTP 401 or 403 pauses **all factory delivery on that client** until you initialize a new client. A 403 for one unregistered host also blocks other hosts on the same client. Use a separate client per registered host, with a separate outbox for each, to isolate delivery failures.
+
+- Up to 512 batches can wait without a copy on disk, including batches whose outbox write failed. When full, the queue drops the oldest of those batches.
+- Set `Config.FactoryOutbox` to a dedicated private directory for restart recovery. The SDK saves the start before invoking the worker. After a crash, replay leaves an unfinished step running. Each batch and its endpoint are written with directory mode `0700` and file mode `0600` on Unix. On Windows, restrict access through the directory ACL. The SDK stores no API key. The next `Init` with that directory replays pending records only to the original endpoint using the current key. Use a separate directory per tenant. A failed write falls back to memory.
+- `Config.FactoryReceipt` receives a `FactoryReceipt` for each automatically queued record with its job ID, event key, record type and result (`accepted`, `dropped` or `waiting` at shutdown). Keep the handler short and concurrency-safe. After delivery stops, `Shutdown` gives pending and running callbacks up to 100 ms to finish, even if its context has expired. It then skips callbacks that have yet to start. A callback already running may finish later.
+- `Config.Warn` receives diagnostics. Recovered retries allow a successful flush. Dropped records, outbox errors and paused delivery remain visible in errors from `ForceFlush` and `Shutdown`. Only persisted data survives exit.
+
+For manual imports, `factory.Send(ctx, batch)` still makes one request. Keep manual batches within the same limits. The receiver accepts an identical record again with HTTP 204, so resending an unchanged batch is safe.
 
 ### Run agents without SDK factory attribution
 
@@ -168,7 +199,7 @@ factory, err := fancy.Factory(fancysauce.Deployment{})
 if err != nil {
     return err
 }
-out, err := builder.Run(ctx, factory.Job(""), fancysauce.Step{}, prompt)
+out, err := (agent.Claude{}).Run(ctx, factory.Job(""), fancysauce.Step{}, prompt)
 ```
 
 The same call sites also work with populated deployment, job and step fields. The SDK ignores those fields, passes no factory environment additions to callbacks and returns an empty batch even on failure. Claude and Codex still return provider output and errors. On an open client, `factory.Send` returns nil without sending anything, including previously stored batches. Keep any queued records until you can deliver them through an enabled client.

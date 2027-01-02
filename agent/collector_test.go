@@ -106,7 +106,8 @@ func TestCodexGoPlugin(t *testing.T) {
 
 func TestCodexManaged(t *testing.T) {
 	const path = "/etc/codex/hooks/fancysauce-nightly.sh"
-	c := codexCollector{managed: path}
+	c := codexCollector{managed: path, job: testJob(t, "install", nil), home: t.TempDir()}
+	markSession(t, c.home, "fancysauce-savings-nightly-test", "01a0f8c5-f490-7ab0-89e3-a1392861f0f5")
 	if !c.valid() || (codexCollector{managed: path, plugin: "fancysauce-savings@test"}).valid() || (codexCollector{managed: "relative"}).valid() {
 		t.Fatal("ambiguous collector")
 	}
@@ -151,12 +152,12 @@ func TestCodexManaged(t *testing.T) {
 				`{"method":"hook/completed","params":{"threadId":"01a0f8c5-f490-7ab0-89e3-a1392861f0f5","turnId":"turn","run":{"source":"system","sourcePath":"/etc/codex/hooks","eventName":"`+complete+`","status":"completed"}}}`,
 				`{"method":"turn/completed","params":{"threadId":"01a0f8c5-f490-7ab0-89e3-a1392861f0f5","turn":{"id":"turn","status":"completed"}}}`)
 			var ids fs.Result
-			err := (&server{stream: s}).turn(Worker{Dir: t.TempDir(), PersistSession: true}, c, "private", true, &Result{}, &ids)
+			err := (&server{stream: s}).turn(Worker{Dir: t.TempDir(), RequireCollector: true}, c, "private", true, &Result{}, &ids)
 			if !strings.Contains(writes.String(), `"ephemeral":false`) {
 				t.Fatal("missing persistent thread request")
 			}
 			if tc.old != "" {
-				if err == nil || len(ids.Requests) > 0 || strings.Contains(writes.String(), "private") != tc.after {
+				if err == nil || len(ids.Requests) > 0 || strings.Contains(writes.String(), `"private"`) != tc.after {
 					t.Fatal("expected refusal", err)
 				}
 			} else if err != nil || len(ids.Requests) != 1 || ids.Requests[0].EventUUID != "4ceb4b67-6715-5b3e-f497-cb440068e1b8" {

@@ -16,6 +16,7 @@ const (
 )
 
 // Deployment identifies a registered worker. IntegrationID defaults to Config.Name.
+// InstallID overrides the installation discovered by a worker.
 type Deployment struct {
 	TenantID, IntegrationID, Host, Namespace, InstallID string
 }
@@ -43,12 +44,17 @@ type Step struct {
 	Visit, Attempt         int
 	LaunchID, ParentStepID string
 	Handoff                *Handoff
+	// DeferLaunch waits for the worker to verify the collector, even with an installation override.
+	DeferLaunch bool
 }
 
 // Result contains only the identities observed by the worker for one session.
 type Result struct {
 	SessionID string
 	Requests  []Request
+	// InstallID identifies the loaded collector. NoCollector suppresses all collector claims.
+	InstallID   string
+	NoCollector bool
 }
 
 // Invoke runs the client's worker with the supplied environment additions.
@@ -69,7 +75,7 @@ func (client *Client) Factory(c Deployment) (*Factory, error) {
 	if c.IntegrationID == "" {
 		c.IntegrationID = client.name
 	}
-	if !validID(c.TenantID) || !validID(c.IntegrationID) || !validID(c.InstallID) ||
+	if !validID(c.TenantID) || !validID(c.IntegrationID) || (c.InstallID != "" && !validID(c.InstallID)) ||
 		strings.TrimSpace(c.Host) == "" || !refID.MatchString(c.Namespace) {
 		return nil, errors.New("fancysauce: invalid scope, namespace or installation")
 	}
@@ -102,6 +108,17 @@ func (j Job) FactoryAttributionEnabled() bool {
 	return j.factory != nil && j.factory.client != nil && !j.factory.client.disableFactoryAttribution
 }
 
+// CollectorInstallID resolves the deployment override or a valid discovered ID.
+func (j Job) CollectorInstallID(discovered string) string {
+	if j.factory != nil && j.factory.installID != "" {
+		return j.factory.installID
+	}
+	if validID(discovered) {
+		return discovered
+	}
+	return ""
+}
+
 // Claude invokes the worker once. A worker error can accompany a nonempty batch.
 func (j Job) Claude(ctx context.Context, step Step, invoke Invoke) (Batch, error) {
 	return j.run(ctx, step, claude, invoke)
@@ -123,6 +140,9 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		return Batch{}, errors.New("fancysauce: missing worker")
 	}
 	if !j.FactoryAttributionEnabled() {
+		if ctx.Value(progressKey{}) != nil {
+			ctx = context.WithValue(ctx, progressKey{}, (*stepProgress)(nil))
+		}
 		_, err := invoke(ctx, nil)
 		return Batch{}, err
 	}
@@ -159,7 +179,7 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	launch := Evidence{
 		Scope: scope, Version: 1, Kind: "launch",
 		JobID: j.id, StepID: stepID, Attempt: step.Attempt,
-		LaunchID: step.LaunchID, Provider: provider, InstallID: j.factory.installID,
+		LaunchID: step.LaunchID, Provider: provider,
 		EventKey: key("launch", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID),
 	}
 	env := []string{
@@ -167,8 +187,16 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 		"FANCYSAUCE_FACTORY_RUN_ENV=SOUS_RUN_ID", "SOUS_RUN_ID=" + j.id,
 		"FANCYSAUCE_FACTORY_LAUNCH_ENV=SOUS_LAUNCH_ID", "SOUS_LAUNCH_ID=" + step.LaunchID,
 	}
-	obs.StartedAt = time.Now().UTC()
-	result, err := invoke(ctx, env)
+	obs.StartedAt, obs.Status = time.Now().UTC(), "running"
+	p := &stepProgress{job: j, launch: launch, seen: make(map[string]bool)}
+	p.start = p.event("start", obs)
+	start := Batch{Events: []Event{p.start}}
+	if !step.DeferLaunch && j.factory.installID != "" {
+		p.launch.InstallID = j.factory.installID
+		start.Evidence = []Evidence{p.launch}
+	}
+	p.queue(start, false)
+	result, err := invoke(context.WithValue(ctx, progressKey{}, p), env)
 	obs.EndedAt = time.Now().UTC()
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
@@ -178,12 +206,14 @@ func (j Job) run(ctx context.Context, step Step, provider string, invoke Invoke)
 	default:
 		obs.Status = "completed"
 	}
-	if validID(result.SessionID) {
-		obs.Links = append(obs.Links, Link{Kind: "original_session", Source: provider, InstallID: launch.InstallID, ID: result.SessionID})
+	p.mu.Lock()
+	p.done = true
+	p.record(result, &obs)
+	batch := p.batch
+	p.batch, p.seen = Batch{}, nil
+	p.mu.Unlock()
+	if p.launch.InstallID == "" || result.NoCollector {
+		j.factory.client.factory.warn(provider + ": collector unavailable or unverified, sending the step without collector evidence")
 	}
-	event := Event{
-		Scope: scope, Version: 2, Observation: obs,
-		EventKey: key("finish", scope.TenantID, scope.IntegrationID, scope.Host, step.LaunchID),
-	}
-	return Batch{Events: []Event{event}, Evidence: evidence(launch, result)}, err
+	return batch, err
 }

@@ -220,27 +220,47 @@ func (c *Client) flushBatch(ctx context.Context) error {
 	return c.batchErr
 }
 
-// ForceFlush waits for completed provider calls and recorded batch results.
-// Factory batches stay under application control.
+// ForceFlush waits for queued factory runs, provider calls and batch results.
 func (c *Client) ForceFlush(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	target := c.factory.boundary()
 	err := c.processor.ForceFlush(ctx)
 	c.batchMu.Lock()
-	defer c.batchMu.Unlock()
-	return errors.Join(err, c.flushBatch(ctx))
+	batchErr := c.flushBatch(ctx)
+	c.batchMu.Unlock()
+	return errors.Join(err, batchErr, c.factory.wait(ctx, target))
 }
 
 // Shutdown drains this client's queues and detaches it from the tracer provider.
 func (c *Client) Shutdown(ctx context.Context) error {
-	c.shutdown.Do(func() {
-		c.closed.Store(true)
+	if c.closed.CompareAndSwap(false, true) {
 		err := c.processor.Shutdown(ctx)
 		c.provider.UnregisterSpanProcessor(c.processor)
 		c.batchMu.Lock()
-		defer c.batchMu.Unlock()
-		c.shutdownErr = errors.Join(err, c.flushBatch(ctx))
-	})
+		batchErr := c.flushBatch(ctx)
+		c.batchMu.Unlock()
+		c.shutdownErr = errors.Join(err, batchErr, c.factory.stop(ctx))
+		close(c.shutdown)
+	} else {
+		select {
+		case <-c.shutdown:
+			return c.finishShutdown(ctx)
+		default:
+		}
+		select {
+		case <-c.shutdown:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return c.finishShutdown(ctx)
+}
+
+func (c *Client) finishShutdown(ctx context.Context) error {
+	if err := c.factory.finishReceipts(ctx); err != nil {
+		return errors.Join(c.shutdownErr, err)
+	}
 	return c.shutdownErr
 }

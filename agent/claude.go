@@ -4,232 +4,160 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"slices"
+	"strconv"
+	"strings"
 
 	fs "github.com/FancysauceAI/sauce-development-kit-go"
 )
 
-// Claude mounts just the collector hooks from an operator-pinned local bundle.
-// The bundle, including its collector files, must remain immutable during Run.
+// Claude runs Claude Code with the user's configuration unless overridden.
 type Claude struct {
 	Worker
-	PluginDir string
+	ConfigDir string
+	// Nil keeps the CLI default. An empty slice selects none.
+	SettingSources, Tools []string
+	// PluginDirs adds session-local plugins. Collector bundles are staged hooks-only.
+	PluginDirs []string
+	MaxTurns   int
 }
 
-const collector = "dist/agents/claude-code/collect.mjs"
-const collectorArg = "${CLAUDE_PLUGIN_ROOT}/" + collector
-
-const goLauncher = "bin/fancysauce"
-const claudeGoCommand = `bash "${CLAUDE_PLUGIN_ROOT}/bin/fancysauce" collect --agent claude-code`
-
-// The launcher silently skips platforms without a bundled collector.
-func checkGoBundle(root string) error {
-	exe := "fancysauce"
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
-	for _, name := range []string{goLauncher, filepath.Join("bin", runtime.GOOS+"-"+runtime.GOARCH, exe)} {
-		if err := checkCollector(root, name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkCollector(root, name string) error {
-	path := filepath.Join(root, name)
-	entry, err := filepath.EvalSymlinks(path)
-	if err != nil || entry != path {
-		return errors.New("agent: missing or redirected collector")
-	}
-	info, err := os.Stat(entry)
-	if err != nil || !info.Mode().IsRegular() {
-		return errors.New("agent: expected collector file")
-	}
-	return nil
-}
-
-var pluginName = regexp.MustCompile(`^fancysauce-savings(-nightly|-preview|-staging)?$`)
-
-type hookGroup struct {
-	Matcher string
-	Hooks   []struct {
-		Type, Command string
-		Args          []string
-	}
-}
-
-type staged struct{ Name, Path string }
-
-func stage(dir string, requireStop bool) (staged, error) {
-	var plugin staged
-	if dir == "" {
-		return plugin, errors.New("agent: missing Claude plugin directory")
-	}
-	root, err := filepath.Abs(dir)
-	if err != nil {
-		return plugin, err
-	}
-	root, err = filepath.EvalSymlinks(root)
-	if err != nil {
-		return plugin, err
-	}
-	file, err := os.Open(filepath.Join(root, ".claude-plugin", "plugin.json"))
-	if err != nil {
-		return plugin, err
-	}
-	defer file.Close()
-	var manifest struct {
-		Name  string
-		Hooks map[string][]hookGroup
-	}
-	if err = json.NewDecoder(io.LimitReader(file, 1<<20)).Decode(&manifest); err != nil || !pluginName.MatchString(manifest.Name) {
-		return plugin, errors.New("agent: expected a FancyTab Claude manifest")
-	}
-	selected := map[string]any{}
-	var folder string
-	for event, groups := range manifest.Hooks {
-		for _, group := range groups {
-			if group.Matcher != "" {
-				continue
-			}
-			for _, hook := range group.Hooks {
-				if hook.Type != "command" {
-					continue
-				}
-				command := map[string]any{"type": "command", "command": hook.Command}
-				var dir string
-				switch {
-				case hook.Command == "node" && slices.Equal(hook.Args, []string{collectorArg}):
-					dir = "dist"
-					command["args"] = []string{collectorArg}
-				case hook.Command == claudeGoCommand && len(hook.Args) == 0:
-					dir = "bin"
-				default:
-					continue
-				}
-				if folder != "" && folder != dir {
-					return plugin, errors.New("agent: inconsistent Claude collector formats")
-				}
-				folder = dir
-				selected[event] = []any{map[string]any{"hooks": []any{command}}}
-			}
-		}
-	}
-	if selected["SessionStart"] == nil || selected["UserPromptSubmit"] == nil || (requireStop && selected["Stop"] == nil) {
-		return plugin, errors.New("agent: missing Claude factory hooks")
-	}
-	if folder == "bin" {
-		err = checkGoBundle(root)
-	} else {
-		err = checkCollector(root, collector)
-	}
-	if err != nil {
-		return plugin, err
-	}
-	data, err := json.Marshal(map[string]any{"name": manifest.Name, "hooks": selected})
-	if err != nil {
-		return plugin, err
-	}
-	tmp, err := os.MkdirTemp("", "factory-plugin-")
-	if err != nil {
-		return plugin, err
-	}
-	defer func() {
-		if plugin.Path == "" {
-			os.RemoveAll(tmp)
-		}
-	}()
-	if err = os.Symlink(filepath.Join(root, folder), filepath.Join(tmp, folder)); err != nil {
-		return plugin, err
-	}
-	if err = os.Mkdir(filepath.Join(tmp, ".claude-plugin"), 0700); err != nil {
-		return plugin, err
-	}
-	if err = os.WriteFile(filepath.Join(tmp, ".claude-plugin", "plugin.json"), data, 0600); err != nil {
-		return plugin, err
-	}
-	path, err := filepath.EvalSymlinks(tmp)
-	if err != nil {
-		return plugin, err
-	}
-	plugin = staged{manifest.Name, path}
-	return plugin, nil
-}
-
-// Run performs one tool-free turn and returns the provider result and batch.
+// Run sends one prompt and returns the provider result and batch.
 func (a Claude) Run(ctx context.Context, job fs.Job, step fs.Step, prompt string) (Result, error) {
-	var result Result
+	var out Result
 	w, err := a.Worker.validate()
 	if err != nil {
-		return result, err
+		return out, err
 	}
-	var plugin staged
-	if job.FactoryAttributionEnabled() {
-		plugin, err = stage(a.PluginDir, w.PersistSession)
+	a.Worker = w
+	config, err := w.configDir("CLAUDE_CONFIG_DIR", a.ConfigDir, ".claude")
+	if err != nil {
+		return out, err
+	}
+	args := []string{"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
+		"--permission-prompts", "none", "--await-initialize"}
+	if w.Model != "" {
+		args = append(args, "--model", w.Model)
+	}
+	if a.MaxTurns < 0 {
+		return out, errors.New("agent: invalid Claude turn limit")
+	}
+	if a.MaxTurns > 0 {
+		args = append(args, "--max-turns", strconv.Itoa(a.MaxTurns))
+	}
+	if a.SettingSources != nil {
+		args = append(args, "--setting-sources", strings.Join(a.SettingSources, ","))
+	}
+	if a.Tools != nil {
+		args = append(args, "--tools", strings.Join(a.Tools, ","))
+	}
+	if w.MCPServers != nil {
+		args = append(args, "--strict-mcp-config")
+	}
+	if w.Ephemeral {
+		args = append(args, "--no-session-persistence")
+	}
+	var pinned string
+	for _, dir := range a.PluginDirs {
+		path, err := filepath.Abs(dir)
 		if err != nil {
-			return result, err
+			return out, err
 		}
-		defer os.RemoveAll(plugin.Path)
+		if collectorFolder(path) {
+			if pinned == "" {
+				pinned = path
+			}
+			continue
+		}
+		args = append(args, "--plugin-dir", path)
 	}
-	result.Batch, err = job.Claude(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
-		var ids fs.Result
-		env = append(env,
-			"CLAUDE_CONFIG_DIR="+filepath.Join(w.Home, ".claude"),
-			"ANTHROPIC_API_KEY="+w.APIKey,
-			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-			"DISABLE_AUTOUPDATER=1",
-		)
+	step.DeferLaunch = true
+	out.Batch, err = job.Claude(ctx, step, func(ctx context.Context, env []string) (fs.Result, error) {
+		ctx, cancel := w.runContext(ctx)
+		defer cancel()
+		env = append(env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1")
+		if a.ConfigDir != "" || os.Getenv("CLAUDE_CONFIG_DIR") != "" {
+			env = append(env, "CLAUDE_CONFIG_DIR="+config)
+		}
+		if w.APIKey != "" || w.BaseURL != "" {
+			env = append(env, "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1")
+		}
+		if w.APIKey != "" {
+			env = append(env, "ANTHROPIC_API_KEY="+w.APIKey)
+		}
 		if w.BaseURL != "" {
 			env = append(env, "ANTHROPIC_BASE_URL="+w.BaseURL)
 		}
-		args := []string{
-			"--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
-			"--model", w.Model, "--max-turns", "1",
-			"--setting-sources", "", "--strict-mcp-config", "--permission-mode", "dontAsk",
-			"--tools", "", "--await-initialize",
+		state := claudeSession{servers: w.MCPServers, job: job, config: config, strict: w.RequireCollector && job.FactoryAttributionEnabled()}
+		if job.FactoryAttributionEnabled() && pinned != "" {
+			loaded, listErr := a.installed(ctx, env)
+			if listErr != nil && state.strict {
+				return fs.Result{NoCollector: true}, errors.New("agent: cannot check installed Claude plugins")
+			}
+			if listErr == nil && !loaded {
+				plugin, stageErr := stage(pinned, !w.Ephemeral)
+				if stageErr != nil && state.strict {
+					return fs.Result{NoCollector: true}, stageErr
+				}
+				state.plugin = plugin
+				if plugin.Path != "" {
+					defer os.RemoveAll(plugin.Path)
+				}
+			}
 		}
-		if !w.PersistSession {
-			args = append(args, "--no-session-persistence")
-		}
-		err := w.execute(ctx, "claude", args, env, func(s stream) error { return claudeTurn(s, plugin, prompt, &result, &ids) })
+		ids := fs.Result{NoCollector: true}
+		err := w.execute(ctx, "claude", args, env, func(s stream) error { return state.turn(s, prompt, &out, &ids) })
 		return ids, err
 	})
-	return result, err
+	return out, err
+}
+
+type claudeSession struct {
+	servers map[string]map[string]any
+	job     fs.Job
+	config  string
+	strict  bool
+	plugin  staged
 }
 
 type claudeFrame struct {
-	Type, Subtype, Result, Outcome string
-	SessionID                      string          `json:"session_id"`
-	RequestID                      string          `json:"request_id"`
-	Parent                         json.RawMessage `json:"parent_tool_use_id"`
-	Error                          bool            `json:"is_error"`
-	Plugins                        []staged
-	Response                       struct {
+	Type, Subtype, Result string
+	SessionID             string          `json:"session_id"`
+	RequestID             string          `json:"request_id"`
+	Parent                json.RawMessage `json:"parent_tool_use_id"`
+	Error                 bool            `json:"is_error"`
+	Plugins               []claudePlugin
+	Request               struct{ Subtype string }
+	Response              struct {
 		RequestID string `json:"request_id"`
 		Subtype   string
 		Response  struct {
-			Applied bool `json:"plugins_applied"`
+			Applied        bool `json:"plugins_applied"`
+			ServersApplied bool `json:"mcp_servers_applied"`
+			Plugins        []claudePlugin
 		}
 	}
 }
 
-func claudeTurn(s stream, plugin staged, prompt string, out *Result, ids *fs.Result) error {
-	collect := plugin.Path != ""
+func (c claudeSession) turn(s stream, prompt string, out *Result, ids *fs.Result) error {
 	init := map[string]any{"subtype": "initialize"}
-	if collect {
-		init["plugins"] = []any{map[string]any{"type": "local", "path": plugin.Path}}
+	if c.servers != nil {
+		init["mcpServers"] = c.servers
 	}
-	if err := s.send(map[string]any{"type": "control_request", "request_id": "startup", "request": init}); err != nil {
+	if c.plugin.Path != "" {
+		init["plugins"] = []any{map[string]any{"type": "local", "path": c.plugin.Path}}
+	}
+	control := func(id string, request any) error {
+		return s.send(map[string]any{"type": "control_request", "request_id": id, "request": request})
+	}
+	if err := control("startup", init); err != nil {
 		return err
 	}
-	ready := false
-	var session string
+	waiting := "startup"
+	var verified, loaded claudePlugin
+	var rejected bool
 	for {
 		var f claudeFrame
 		raw, err := s.read(&f)
@@ -238,42 +166,86 @@ func claudeTurn(s stream, plugin staged, prompt string, out *Result, ids *fs.Res
 		}
 		switch f.Type {
 		case "control_response":
-			if ready || f.Response.RequestID != "startup" || f.Response.Subtype != "success" {
+			r := f.Response
+			if waiting == "" || r.RequestID != waiting || r.Subtype != "success" {
 				return errors.New("agent: invalid Claude initialization")
 			}
-			if collect && !f.Response.Response.Applied {
-				return errors.New("agent: Claude did not confirm the plugin")
+			if waiting == "startup" && len(c.servers) > 0 && !r.Response.ServersApplied {
+				return errors.New("agent: Claude did not apply MCP servers")
 			}
-			ready = true
+			if waiting == "startup" && c.plugin.Path != "" && !r.Response.Applied {
+				rejected = true
+				if c.strict {
+					return errors.New("agent: Claude did not confirm the plugin")
+				}
+			}
+			if waiting == "startup" && c.strict {
+				waiting = "collector"
+				if err := control(waiting, map[string]string{"subtype": "reload_plugins"}); err != nil {
+					return err
+				}
+				continue
+			}
+			if c.strict {
+				verified = c.collector(r.Response.Plugins)
+				if verified.Name == "" {
+					return errors.New("agent: missing Claude collector")
+				}
+			}
+			waiting = ""
 			message := map[string]string{"role": "user", "content": prompt}
 			if err := s.send(map[string]any{"type": "user", "message": message, "parent_tool_use_id": nil}); err != nil {
 				return err
 			}
-			if err := s.input.Close(); err != nil {
+		case "control_request":
+			reply := map[string]any{"subtype": "error", "request_id": f.RequestID, "error": "No user is available"}
+			if f.Request.Subtype == "can_use_tool" {
+				reply = map[string]any{"subtype": "success", "request_id": f.RequestID, "response": map[string]string{"behavior": "deny", "message": "No user is available"}}
+			}
+			if err := s.send(map[string]any{"type": "control_response", "response": reply}); err != nil {
 				return err
 			}
-		case "control_request":
-			return errors.New("agent: unexpected Claude request")
 		case "system":
-			if collect && f.Subtype == "hook_response" && f.Outcome != "success" {
-				return errors.New("agent: Claude hook failed")
-			}
 			if f.Subtype == "init" {
-				if !ready || f.SessionID == "" || session != "" || (collect && !slices.Contains(f.Plugins, plugin)) {
-					return errors.New("agent: missing Claude plugin or session")
+				if waiting != "" || f.SessionID == "" || out.SessionID != "" {
+					return errors.New("agent: invalid Claude session")
 				}
-				session = f.SessionID
-				if collect {
-					ids.SessionID = session
+				out.SessionID = f.SessionID
+				for _, p := range f.Plugins {
+					out.Plugins = append(out.Plugins, p.Name)
+				}
+				if c.job.FactoryAttributionEnabled() {
+					loaded = c.collector(f.Plugins)
+					if c.strict && loaded != verified {
+						return errors.New("agent: Claude collector changed during startup")
+					}
+					if loaded.Name != "" && !rejected {
+						ids.InstallID = sessionInstall(c.job, c.config, out.SessionID)
+						ids.NoCollector = ids.InstallID == ""
+						ids.SessionID = out.SessionID
+						fs.ReportProgress(s.ctx, *ids)
+					}
 				}
 			}
 		case "assistant":
-			if collect && session != "" && f.SessionID == session && string(f.Parent) == "null" && f.RequestID != "" {
-				ids.Requests = append(ids.Requests, fs.Request{RequestID: f.RequestID})
+			if ids.SessionID != "" && f.SessionID == ids.SessionID && string(f.Parent) == "null" && f.RequestID != "" {
+				request := fs.Request{RequestID: f.RequestID}
+				ids.Requests = append(ids.Requests, request)
+				if !ids.NoCollector {
+					fs.ReportProgress(s.ctx, fs.Result{Requests: []fs.Request{request}})
+				}
 			}
 		case "result":
-			if session == "" || f.SessionID != session {
+			if out.SessionID == "" || f.SessionID != out.SessionID {
 				return errors.New("agent: mismatched Claude result session")
+			}
+			if ids.SessionID != "" && ids.InstallID == "" {
+				// The first run can create install.json during a hook.
+				ids.InstallID = sessionInstall(c.job, c.config, out.SessionID)
+				ids.NoCollector = ids.InstallID == ""
+			}
+			if c.strict && ids.NoCollector {
+				return errors.New("agent: unverified Claude collector session")
 			}
 			out.Native = slices.Clone(raw)
 			out.Text = f.Result
